@@ -266,8 +266,8 @@ The remaining protocol and integration work is tracked in this repository.
 ## Development
 
 The project builds with mach 7. Each dependency is pinned by its committed gitlink
-under `dep/`. WebSocket handshake keys use base64 from mach-encoding. std and
-mach-encoding follow `branch/dev` until their v7 releases.
+under `dep/`, at the release version `mach.toml` names. WebSocket handshake keys
+use base64 from mach-encoding.
 
 ```sh
 mach dep pull .
