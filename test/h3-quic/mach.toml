@@ -1,6 +1,6 @@
 [project]
 id = "h3quic"
-mach = ">=7.17.0, <9"
+mach = "^8"
 version = "0.0.0"
 src = "src"
 work = "out/{target.name}/{profile.name}"
@@ -59,8 +59,22 @@ path = "../.."
 
 [dep.std]
 git = "https://github.com/briar-systems/mach-std"
-version = "^10.0.0"
+version = "^10.9.0"
+pin = "16dbd9df13c750ad75f6c1cf7b73d943d8efdbf0"
 
 [dep.quic]
 git = "https://github.com/briar-systems/mach-quic"
-version = "^0.27.0"
+version = "^0.29.0"
+pin = "c96c8400a639f8dd45bdb878e7b64213f72a05a5"
+
+[dep.crypto]
+pin = "a3da4113ff069871980f95919679f1d7b2fa6c7c"
+
+[dep.tls]
+pin = "d8f9c1c0e8fc140564a1f2226a3986b9dc6a94c0"
+
+[dep.pki]
+pin = "00aa1ce6594b9d8c4cc835d1e956403d955f4c19"
+
+[dep.encoding]
+pin = "2d12256785b77e3455850fe13f869735e0590f39"

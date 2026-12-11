@@ -8,3 +8,4 @@ test/*/out/
 /dep/
 /test/fuzz/dep/
 /test/load/dep/
+/test/h3-quic/dep/
