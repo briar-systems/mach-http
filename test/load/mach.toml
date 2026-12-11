@@ -1,6 +1,6 @@
 [project]
 id = "load"
-mach = ">=7.17.0, <9"
+mach = "^8"
 version = "0.0.0"
 src = "src"
 work = "out/{target.name}/{profile.name}"
@@ -60,3 +60,7 @@ path = "../.."
 [dep.std]
 git = "https://github.com/briar-systems/mach-std"
 version = "^10.0.0"
+pin = "19a63c781619113790b2cf3e6ac99571dec6c2d1"
+
+[dep.encoding]
+pin = "ebaad02fe4acf857f0545ab114e84e4a0bef9e0d"

@@ -1,7 +1,7 @@
 [project]
 id = "fuzz"
 version = "0.0.0"
-mach = ">=7.17.0, <9"
+mach = "^8"
 src = "src"
 work = "out/{target.name}/{profile.name}"
 
@@ -57,8 +57,11 @@ need = []
 [dep.http]
 path = "../.."
 
-# std is selected by ref and its pin is the committed gitlink under dep/,
-# as in the other subprojects, because a path dependency carries no pin for it
+# std and encoding are pinned here because a path dependency carries no pin for them
 [dep.std]
 git = "https://github.com/briar-systems/mach-std"
 version = "^10.0.0"
+pin = "19a63c781619113790b2cf3e6ac99571dec6c2d1"
+
+[dep.encoding]
+pin = "ebaad02fe4acf857f0545ab114e84e4a0bef9e0d"
