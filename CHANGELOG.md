@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.26.1] - 2026-12-11
+
+### Changed
+
+- The compiler range admits mach 8: `mach = ">=7.17.0, <9"`, and dependencies move to releases that admit it.
+- The `test/h3-quic` integration project stays on mach-quic 0.27 until mach-quic moves to mach 8.
+
 ## [0.26.0] - 2026-11-23
 
 ### Changed

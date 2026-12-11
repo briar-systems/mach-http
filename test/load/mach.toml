@@ -1,6 +1,6 @@
 [project]
 id = "load"
-mach = "^7"
+mach = ">=7.17.0, <9"
 version = "0.0.0"
 src = "src"
 work = "out/{target.name}/{profile.name}"
