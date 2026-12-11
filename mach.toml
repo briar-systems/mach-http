@@ -1,7 +1,7 @@
 [project]
 id = "http"
-mach = ">=7.17.0, <9"
-version = "0.26.1"
+mach = "^8"
+version = "0.26.2"
 src = "src"
 work = "out/{target.name}/{profile.name}"
 
@@ -58,7 +58,9 @@ need = []
 [dep.std]
 git = "https://github.com/briar-systems/mach-std"
 version = "^10.0.0"
+pin = "19a63c781619113790b2cf3e6ac99571dec6c2d1"
 
 [dep.encoding]
 git = "https://github.com/briar-systems/mach-encoding"
 version = "^0.1.0"
+pin = "ebaad02fe4acf857f0545ab114e84e4a0bef9e0d"
