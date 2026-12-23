@@ -1,14 +1,21 @@
 # bounded transactional hpack codec
 
 use http.core.field;
+use http.h2.huffman;
 use std.memory;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
 use std.types.size.usize;
 use std.types.string.str;
-use std.types.string.str_len;
+use std.types.string.str_view;
 use std.types.view;
+
+fwd huffman_decode:             huffman.decode;
+fwd huffman_encode:             huffman.encode;
+fwd huffman_encode_lower:       huffman.encode_lower;
+fwd huffman_encoded_size:       huffman.encoded_size;
+fwd huffman_encoded_size_lower: huffman.encoded_size_lower;
 
 pub def Error: u8;
 pub val ERROR_NONE:         Error = 0;
@@ -304,249 +311,79 @@ fun table_store(table: *DynamicTable, name: view.View, value: view.View,
     ret true;
 }
 
-fun text(value: str) view.View {
-    ret view.view(value, str_len(value));
-}
+# the static table of rfc 7541 appendix a, which counts from 1
+val STATIC: [62]Entry = [62]Entry{
+    Entry{},
+    Entry{name: view.View{data: ":authority", len: 10}, value: view.View{data: "", len: 0}, size: 42},
+    Entry{name: view.View{data: ":method", len: 7}, value: view.View{data: "GET", len: 3}, size: 42},
+    Entry{name: view.View{data: ":method", len: 7}, value: view.View{data: "POST", len: 4}, size: 43},
+    Entry{name: view.View{data: ":path", len: 5}, value: view.View{data: "/", len: 1}, size: 38},
+    Entry{name: view.View{data: ":path", len: 5}, value: view.View{data: "/index.html", len: 11}, size: 48},
+    Entry{name: view.View{data: ":scheme", len: 7}, value: view.View{data: "http", len: 4}, size: 43},
+    Entry{name: view.View{data: ":scheme", len: 7}, value: view.View{data: "https", len: 5}, size: 44},
+    Entry{name: view.View{data: ":status", len: 7}, value: view.View{data: "200", len: 3}, size: 42},
+    Entry{name: view.View{data: ":status", len: 7}, value: view.View{data: "204", len: 3}, size: 42},
+    Entry{name: view.View{data: ":status", len: 7}, value: view.View{data: "206", len: 3}, size: 42},
+    Entry{name: view.View{data: ":status", len: 7}, value: view.View{data: "304", len: 3}, size: 42},
+    Entry{name: view.View{data: ":status", len: 7}, value: view.View{data: "400", len: 3}, size: 42},
+    Entry{name: view.View{data: ":status", len: 7}, value: view.View{data: "404", len: 3}, size: 42},
+    Entry{name: view.View{data: ":status", len: 7}, value: view.View{data: "500", len: 3}, size: 42},
+    Entry{name: view.View{data: "accept-charset", len: 14}, value: view.View{data: "", len: 0}, size: 46},
+    Entry{name: view.View{data: "accept-encoding", len: 15}, value: view.View{data: "gzip, deflate", len: 13}, size: 60},
+    Entry{name: view.View{data: "accept-language", len: 15}, value: view.View{data: "", len: 0}, size: 47},
+    Entry{name: view.View{data: "accept-ranges", len: 13}, value: view.View{data: "", len: 0}, size: 45},
+    Entry{name: view.View{data: "accept", len: 6}, value: view.View{data: "", len: 0}, size: 38},
+    Entry{name: view.View{data: "access-control-allow-origin", len: 27}, value: view.View{data: "", len: 0}, size: 59},
+    Entry{name: view.View{data: "age", len: 3}, value: view.View{data: "", len: 0}, size: 35},
+    Entry{name: view.View{data: "allow", len: 5}, value: view.View{data: "", len: 0}, size: 37},
+    Entry{name: view.View{data: "authorization", len: 13}, value: view.View{data: "", len: 0}, size: 45},
+    Entry{name: view.View{data: "cache-control", len: 13}, value: view.View{data: "", len: 0}, size: 45},
+    Entry{name: view.View{data: "content-disposition", len: 19}, value: view.View{data: "", len: 0}, size: 51},
+    Entry{name: view.View{data: "content-encoding", len: 16}, value: view.View{data: "", len: 0}, size: 48},
+    Entry{name: view.View{data: "content-language", len: 16}, value: view.View{data: "", len: 0}, size: 48},
+    Entry{name: view.View{data: "content-length", len: 14}, value: view.View{data: "", len: 0}, size: 46},
+    Entry{name: view.View{data: "content-location", len: 16}, value: view.View{data: "", len: 0}, size: 48},
+    Entry{name: view.View{data: "content-range", len: 13}, value: view.View{data: "", len: 0}, size: 45},
+    Entry{name: view.View{data: "content-type", len: 12}, value: view.View{data: "", len: 0}, size: 44},
+    Entry{name: view.View{data: "cookie", len: 6}, value: view.View{data: "", len: 0}, size: 38},
+    Entry{name: view.View{data: "date", len: 4}, value: view.View{data: "", len: 0}, size: 36},
+    Entry{name: view.View{data: "etag", len: 4}, value: view.View{data: "", len: 0}, size: 36},
+    Entry{name: view.View{data: "expect", len: 6}, value: view.View{data: "", len: 0}, size: 38},
+    Entry{name: view.View{data: "expires", len: 7}, value: view.View{data: "", len: 0}, size: 39},
+    Entry{name: view.View{data: "from", len: 4}, value: view.View{data: "", len: 0}, size: 36},
+    Entry{name: view.View{data: "host", len: 4}, value: view.View{data: "", len: 0}, size: 36},
+    Entry{name: view.View{data: "if-match", len: 8}, value: view.View{data: "", len: 0}, size: 40},
+    Entry{name: view.View{data: "if-modified-since", len: 17}, value: view.View{data: "", len: 0}, size: 49},
+    Entry{name: view.View{data: "if-none-match", len: 13}, value: view.View{data: "", len: 0}, size: 45},
+    Entry{name: view.View{data: "if-range", len: 8}, value: view.View{data: "", len: 0}, size: 40},
+    Entry{name: view.View{data: "if-unmodified-since", len: 19}, value: view.View{data: "", len: 0}, size: 51},
+    Entry{name: view.View{data: "last-modified", len: 13}, value: view.View{data: "", len: 0}, size: 45},
+    Entry{name: view.View{data: "link", len: 4}, value: view.View{data: "", len: 0}, size: 36},
+    Entry{name: view.View{data: "location", len: 8}, value: view.View{data: "", len: 0}, size: 40},
+    Entry{name: view.View{data: "max-forwards", len: 12}, value: view.View{data: "", len: 0}, size: 44},
+    Entry{name: view.View{data: "proxy-authenticate", len: 18}, value: view.View{data: "", len: 0}, size: 50},
+    Entry{name: view.View{data: "proxy-authorization", len: 19}, value: view.View{data: "", len: 0}, size: 51},
+    Entry{name: view.View{data: "range", len: 5}, value: view.View{data: "", len: 0}, size: 37},
+    Entry{name: view.View{data: "referer", len: 7}, value: view.View{data: "", len: 0}, size: 39},
+    Entry{name: view.View{data: "refresh", len: 7}, value: view.View{data: "", len: 0}, size: 39},
+    Entry{name: view.View{data: "retry-after", len: 11}, value: view.View{data: "", len: 0}, size: 43},
+    Entry{name: view.View{data: "server", len: 6}, value: view.View{data: "", len: 0}, size: 38},
+    Entry{name: view.View{data: "set-cookie", len: 10}, value: view.View{data: "", len: 0}, size: 42},
+    Entry{name: view.View{data: "strict-transport-security", len: 25}, value: view.View{data: "", len: 0}, size: 57},
+    Entry{name: view.View{data: "transfer-encoding", len: 17}, value: view.View{data: "", len: 0}, size: 49},
+    Entry{name: view.View{data: "user-agent", len: 10}, value: view.View{data: "", len: 0}, size: 42},
+    Entry{name: view.View{data: "vary", len: 4}, value: view.View{data: "", len: 0}, size: 36},
+    Entry{name: view.View{data: "via", len: 3}, value: view.View{data: "", len: 0}, size: 35},
+    Entry{name: view.View{data: "www-authenticate", len: 16}, value: view.View{data: "", len: 0}, size: 48},
+};
 
-fun make_entry(name: str, value: str) Entry {
-    val name_view:  view.View = text(name);
-    val value_view: view.View = text(value);
-    ret Entry{name: name_view, value: value_view,
-        size: entry_size(name_view, value_view), sensitive: false};
-}
+# the first index of the dynamic table
+val STATIC_END: usize = $length_of(STATIC);
 
+# the static entry at an index, with an empty name for an index outside the table
 pub fun static_entry(index: usize) Entry {
-    if (index == 1)  { ret make_entry(":authority", ""); }
-    if (index == 2)  { ret make_entry(":method", "GET"); }
-    if (index == 3)  { ret make_entry(":method", "POST"); }
-    if (index == 4)  { ret make_entry(":path", "/"); }
-    if (index == 5)  { ret make_entry(":path", "/index.html"); }
-    if (index == 6)  { ret make_entry(":scheme", "http"); }
-    if (index == 7)  { ret make_entry(":scheme", "https"); }
-    if (index == 8)  { ret make_entry(":status", "200"); }
-    if (index == 9)  { ret make_entry(":status", "204"); }
-    if (index == 10) { ret make_entry(":status", "206"); }
-    if (index == 11) { ret make_entry(":status", "304"); }
-    if (index == 12) { ret make_entry(":status", "400"); }
-    if (index == 13) { ret make_entry(":status", "404"); }
-    if (index == 14) { ret make_entry(":status", "500"); }
-    if (index == 15) { ret make_entry("accept-charset", ""); }
-    if (index == 16) { ret make_entry("accept-encoding", "gzip, deflate"); }
-    if (index == 17) { ret make_entry("accept-language", ""); }
-    if (index == 18) { ret make_entry("accept-ranges", ""); }
-    if (index == 19) { ret make_entry("accept", ""); }
-    if (index == 20) { ret make_entry("access-control-allow-origin", ""); }
-    if (index == 21) { ret make_entry("age", ""); }
-    if (index == 22) { ret make_entry("allow", ""); }
-    if (index == 23) { ret make_entry("authorization", ""); }
-    if (index == 24) { ret make_entry("cache-control", ""); }
-    if (index == 25) { ret make_entry("content-disposition", ""); }
-    if (index == 26) { ret make_entry("content-encoding", ""); }
-    if (index == 27) { ret make_entry("content-language", ""); }
-    if (index == 28) { ret make_entry("content-length", ""); }
-    if (index == 29) { ret make_entry("content-location", ""); }
-    if (index == 30) { ret make_entry("content-range", ""); }
-    if (index == 31) { ret make_entry("content-type", ""); }
-    if (index == 32) { ret make_entry("cookie", ""); }
-    if (index == 33) { ret make_entry("date", ""); }
-    if (index == 34) { ret make_entry("etag", ""); }
-    if (index == 35) { ret make_entry("expect", ""); }
-    if (index == 36) { ret make_entry("expires", ""); }
-    if (index == 37) { ret make_entry("from", ""); }
-    if (index == 38) { ret make_entry("host", ""); }
-    if (index == 39) { ret make_entry("if-match", ""); }
-    if (index == 40) { ret make_entry("if-modified-since", ""); }
-    if (index == 41) { ret make_entry("if-none-match", ""); }
-    if (index == 42) { ret make_entry("if-range", ""); }
-    if (index == 43) { ret make_entry("if-unmodified-since", ""); }
-    if (index == 44) { ret make_entry("last-modified", ""); }
-    if (index == 45) { ret make_entry("link", ""); }
-    if (index == 46) { ret make_entry("location", ""); }
-    if (index == 47) { ret make_entry("max-forwards", ""); }
-    if (index == 48) { ret make_entry("proxy-authenticate", ""); }
-    if (index == 49) { ret make_entry("proxy-authorization", ""); }
-    if (index == 50) { ret make_entry("range", ""); }
-    if (index == 51) { ret make_entry("referer", ""); }
-    if (index == 52) { ret make_entry("refresh", ""); }
-    if (index == 53) { ret make_entry("retry-after", ""); }
-    if (index == 54) { ret make_entry("server", ""); }
-    if (index == 55) { ret make_entry("set-cookie", ""); }
-    if (index == 56) { ret make_entry("strict-transport-security", ""); }
-    if (index == 57) { ret make_entry("transfer-encoding", ""); }
-    if (index == 58) { ret make_entry("user-agent", ""); }
-    if (index == 59) { ret make_entry("vary", ""); }
-    if (index == 60) { ret make_entry("via", ""); }
-    if (index == 61) { ret make_entry("www-authenticate", ""); }
-    ret make_entry("", "");
-}
-
-val HUFFMAN_LENGTHS_0: str = "-7<<<<<<<8><<><<<<<<<<><<<<<<<<<&**,-&(+**(+(&&&%%%&&&&&&&'(/&,*";
-val HUFFMAN_LENGTHS_1: str = "-&''''''''''''''''''''''('(-3-.&/%&%&%&&&%''&&&%&'&%%&'''''/+.-<";
-val HUFFMAN_LENGTHS_2: str = "4644666767777787886787777567677865466775766856775565767746667667";
-val HUFFMAN_LENGTHS_3: str = "::436769:::;;:8935:;;:;855::<;;;48456557669988:7:;::;;;;;<;;;;;:";
-
-fun huffman_length(symbol: usize) u8 {
-    if (symbol < 64)   { ret HUFFMAN_LENGTHS_0[symbol] - 32; }
-    if (symbol < 128)  { ret HUFFMAN_LENGTHS_1[symbol - 64] - 32; }
-    if (symbol < 192)  { ret HUFFMAN_LENGTHS_2[symbol - 128] - 32; }
-    if (symbol < 256)  { ret HUFFMAN_LENGTHS_3[symbol - 192] - 32; }
-    if (symbol == 256) { ret 30; }
-    ret 0;
-}
-
-fun huffman_first(length: u8) u32 {
-    if (length == 5)  { ret 0x0; }
-    if (length == 6)  { ret 0x14; }
-    if (length == 7)  { ret 0x5c; }
-    if (length == 8)  { ret 0xf8; }
-    if (length == 10) { ret 0x3f8; }
-    if (length == 11) { ret 0x7fa; }
-    if (length == 12) { ret 0xffa; }
-    if (length == 13) { ret 0x1ff8; }
-    if (length == 14) { ret 0x3ffc; }
-    if (length == 15) { ret 0x7ffc; }
-    if (length == 19) { ret 0x7fff0; }
-    if (length == 20) { ret 0xfffe6; }
-    if (length == 21) { ret 0x1fffdc; }
-    if (length == 22) { ret 0x3fffd2; }
-    if (length == 23) { ret 0x7fffd8; }
-    if (length == 24) { ret 0xffffea; }
-    if (length == 25) { ret 0x1ffffec; }
-    if (length == 26) { ret 0x3ffffe0; }
-    if (length == 27) { ret 0x7ffffde; }
-    if (length == 28) { ret 0xfffffe2; }
-    if (length == 30) { ret 0x3ffffffc; }
-    ret 0;
-}
-
-fun huffman_code(symbol: usize) u32 {
-    val length: u8    = huffman_length(symbol);
-    var rank:   u32   = 0;
-    var i:      usize = 0;
-    for (i < symbol) {
-        if (huffman_length(i) == length) { rank = rank + 1; }
-        i = i + 1;
-    }
-    ret huffman_first(length) + rank;
-}
-
-fun huffman_symbol(code: u32, length: u8) usize {
-    val first: u32 = huffman_first(length);
-    if (first == 0 && length != 5) { ret 257; }
-    if (code < first)              { ret 257; }
-    val rank:    u32   = code - first;
-    var current: u32   = 0;
-    var symbol:  usize = 0;
-    for (symbol < 257) {
-        if (huffman_length(symbol) == length) {
-            if (current == rank) { ret symbol; }
-            current = current + 1;
-        }
-        symbol = symbol + 1;
-    }
-    ret 257;
-}
-
-pub fun huffman_decode(input: *u8, input_length: usize, output: *u8,
-    output_capacity: usize, max_output: usize) usize {
-    if ((input == nil && input_length != 0) || output == nil) { ret (-1)::usize; }
-    var output_length: usize = 0;
-    var code:          u32   = 0;
-    var bits:          u8    = 0;
-    var i:             usize = 0;
-    for (i < input_length) {
-        var shift: i8 = 7;
-        for (shift >= 0) {
-            code = (code << 1) | ((input[i] >> shift::u8) & 1)::u32;
-            bits = bits + 1;
-            val symbol: usize = huffman_symbol(code, bits);
-            if (symbol == 256) { ret (-1)::usize; }
-            if (symbol < 256) {
-                if (output_length >= output_capacity || output_length >= max_output) {
-                    ret (-1)::usize;
-                }
-                output[output_length] = symbol::u8;
-                output_length         = output_length + 1;
-                code                  = 0;
-                bits                  = 0;
-            }
-            or (bits >= 30) { ret (-1)::usize; }
-            shift = shift - 1;
-        }
-        i = i + 1;
-    }
-    if (bits > 7 || (bits != 0 && code != ((1::u32 << bits) - 1))) {
-        ret (-1)::usize;
-    }
-    ret output_length;
-}
-
-pub fun huffman_encoded_size(input: *u8, input_length: usize) usize {
-    ret huffman_size(input, input_length, false);
-}
-
-fun symbol_at(input: *u8, i: usize, fold: bool) usize {
-    if (fold) { ret field.lower(input[i])::usize; }
-    ret input[i]::usize;
-}
-
-# `fold` sizes and writes the input's ascii lowercase instead of the input
-fun huffman_size(input: *u8, input_length: usize, fold: bool) usize {
-    if (input == nil && input_length != 0) { ret (-1)::usize; }
-    var bits: u64   = 0;
-    var i:    usize = 0;
-    for (i < input_length) {
-        bits = bits + huffman_length(symbol_at(input, i, fold))::u64;
-        if (bits > ((-1)::usize)::u64 * 8) { ret (-1)::usize; }
-        i = i + 1;
-    }
-    ret ((bits + 7) / 8)::usize;
-}
-
-pub fun huffman_encode(input: *u8, input_length: usize,
-    output: *u8, output_capacity: usize) usize {
-    ret huffman_write(input, input_length, output, output_capacity, false);
-}
-
-pub fun huffman_encode_lower(input: *u8, input_length: usize,
-    output: *u8, output_capacity: usize) usize {
-    ret huffman_write(input, input_length, output, output_capacity, true);
-}
-
-pub fun huffman_encoded_size_lower(input: *u8, input_length: usize) usize {
-    ret huffman_size(input, input_length, true);
-}
-
-fun huffman_write(input: *u8, input_length: usize,
-    output: *u8, output_capacity: usize, fold: bool) usize {
-    val required: usize = huffman_size(input, input_length, fold);
-    if (required == (-1)::usize || output == nil || output_capacity < required) {
-        ret (-1)::usize;
-    }
-    memory.raw_zero(output, required);
-    var bit_offset: usize = 0;
-    var i:          usize = 0;
-    for (i < input_length) {
-        val symbol: usize = symbol_at(input, i, fold);
-        val code:   u32   = huffman_code(symbol);
-        val length: u8    = huffman_length(symbol);
-        var bit:    u8    = length;
-        for (bit > 0) {
-            bit = bit - 1;
-            if (((code >> bit) & 1) != 0) {
-                output[bit_offset / 8] = output[bit_offset / 8]
-                    | (1 << (7 - (bit_offset % 8))::u8);
-            }
-            bit_offset = bit_offset + 1;
-        }
-        i = i + 1;
-    }
-    for ((bit_offset % 8) != 0) {
-        output[bit_offset / 8] = output[bit_offset / 8]
-            | (1 << (7 - (bit_offset % 8))::u8);
-        bit_offset = bit_offset + 1;
-    }
-    ret required;
+    if (index >= STATIC_END) { ret Entry{}; }
+    ret STATIC[index];
 }
 
 pub fun decode_integer(input: *u8, input_length: usize, offset: usize,
@@ -668,9 +505,8 @@ fun shadow_add(shadow: *Shadow, item: Entry) bool {
 }
 
 fun shadow_lookup(shadow: *Shadow, index: usize) Entry {
-    if (index >= 1 && index <= 61) { ret static_entry(index); }
-    if (index < 62)                { ret make_entry("", ""); }
-    var dynamic_index: usize = index - 62;
+    if (index < STATIC_END) { ret static_entry(index); }
+    var dynamic_index: usize = index - STATIC_END;
     val pending_count: usize = shadow_active_pending(shadow);
     if (dynamic_index < pending_count) {
         ret shadow.pending[shadow.pending_count - 1 - dynamic_index];
@@ -679,36 +515,52 @@ fun shadow_lookup(shadow: *Shadow, index: usize) Entry {
     if (dynamic_index < shadow.original_count) {
         ret shadow.table.items[dynamic_index];
     }
-    ret make_entry("", "");
+    ret Entry{};
 }
 
-# names match in any case, since the encoder writes them lowercase
-fun shadow_find(shadow: *Shadow, name: view.View, value: view.View,
-    exact_value: bool) usize {
+# where a field stands in the static and dynamic tables
+# ---
+# exact: the lowest index whose name and value both match, or zero
+# name:  the lowest index whose name matches, or zero
+rec Match {
+    exact: usize;
+    name:  usize;
+}
+
+# notes an entry whose name matches, and tells whether its value does too, which
+# ends the search. names match in any case, since the encoder writes them
+# lowercase
+fun match_entry(found: *Match, entry: *Entry, index: usize, name: view.View,
+    value: view.View) bool {
+    if (!field.name_equal(entry.name, name)) { ret false; }
+    if (found.name == 0)                     { found.name = index; }
+    if (!same(entry.value, value))           { ret false; }
+    found.exact = index;
+    ret true;
+}
+
+fun shadow_find(shadow: *Shadow, name: view.View, value: view.View) Match {
+    var found: Match;
     var index: usize = 1;
-    for (index <= 61) {
-        val item: Entry = static_entry(index);
-        if (field.name_equal(item.name, name) && (!exact_value || same(item.value, value))) { ret index; }
+    for (index < STATIC_END) {
+        if (match_entry(?found, ?STATIC[index], index, name, value)) { ret found; }
         index = index + 1;
     }
-    val pending_count: usize = shadow_active_pending(shadow);
-    var dynamic_index: usize = 0;
-    for (dynamic_index < pending_count) {
-        val item: Entry = shadow.pending[shadow.pending_count - 1 - dynamic_index];
-        if (field.name_equal(item.name, name) && (!exact_value || same(item.value, value))) {
-            ret 62 + dynamic_index;
-        }
-        dynamic_index = dynamic_index + 1;
+    var pending: usize = shadow.pending_count;
+    for (pending > shadow.pending_start) {
+        pending = pending - 1;
+        if (match_entry(?found, ?shadow.pending[pending], index, name, value)) { ret found; }
+        index = index + 1;
     }
     var original: usize = 0;
     for (original < shadow.original_count) {
-        val item: Entry = shadow.table.items[original];
-        if (field.name_equal(item.name, name) && (!exact_value || same(item.value, value))) {
-            ret 62 + pending_count + original;
+        if (match_entry(?found, ?shadow.table.items[original], index, name, value)) {
+            ret found;
         }
         original = original + 1;
+        index    = index + 1;
     }
-    ret 0;
+    ret found;
 }
 
 fun shadow_commit(shadow: *Shadow) bool {
@@ -780,7 +632,7 @@ fun decode_string(decoder: *Decoder, input: *u8,
     if (offset >= input_length) {
         ret StringResult{value: view.view(nil, 0), next: offset, error: ERROR_INPUT};
     }
-    val huffman:        bool    = (input[offset] & 0x80) != 0;
+    val compressed:     bool    = (input[offset] & 0x80) != 0;
     val decoded_length: Integer = decode_integer(input, input_length, offset, 7);
     if (decoded_length.error != ERROR_NONE || decoded_length.value > ((-1)::usize)::u64) {
         var error: Error = decoded_length.error;
@@ -793,9 +645,9 @@ fun decode_string(decoder: *Decoder, input: *u8,
         ret StringResult{value: view.view(nil, 0), next: offset, error: ERROR_INPUT};
     }
     val start: usize = decoder.storage_length;
-    if (huffman) {
+    if (compressed) {
         val available: usize = decoder.storage_capacity - start;
-        val written:   usize = huffman_decode(?input[decoded_length.next], encoded_length,
+        val written:   usize = huffman.decode(?input[decoded_length.next], encoded_length,
             ?decoder.storage[start], available, decoder.limits.max_string_bytes);
         if (written == (-1)::usize) {
             ret StringResult{value: view.view(nil, 0), next: offset, error: ERROR_HUFFMAN};
@@ -995,8 +847,12 @@ fun encode_string(output: *u8, capacity: usize, value: view.View,
     use_huffman: bool, fold: bool) usize {
     if (!view_valid(value) || output == nil || capacity == 0) { ret 0; }
     var encoded_length: usize = value.len;
-    if (use_huffman) {
-        encoded_length = huffman_size(value.data, value.len, fold);
+    if (use_huffman && fold) {
+        encoded_length = huffman.encoded_size_lower(value.data, value.len);
+        if (encoded_length == (-1)::usize) { ret 0; }
+    }
+    or (use_huffman) {
+        encoded_length = huffman.encoded_size(value.data, value.len);
         if (encoded_length == (-1)::usize) { ret 0; }
     }
     var pattern: u8 = 0;
@@ -1005,8 +861,14 @@ fun encode_string(output: *u8, capacity: usize, value: view.View,
         output, capacity);
     if (prefix == 0 || encoded_length > capacity - prefix) { ret 0; }
     if (use_huffman) {
-        if (huffman_write(value.data, value.len, ?output[prefix],
-            capacity - prefix, fold) != encoded_length) { ret 0; }
+        var written: usize = 0;
+        if (fold) {
+            written = huffman.encode_lower(value.data, value.len, ?output[prefix], capacity - prefix);
+        }
+        or {
+            written = huffman.encode(value.data, value.len, ?output[prefix], capacity - prefix);
+        }
+        if (written != encoded_length) { ret 0; }
     }
     or {
         copy_name(?output[prefix], value.data, value.len, fold);
@@ -1065,9 +927,9 @@ pub fun encoder_field(encoder: *Encoder, item: field.Field,
     var mode: Representation = representation;
     if (item.sensitive) { mode = REPRESENT_NEVER; }
     val start: usize = encoder.output_length;
-    val exact: usize = shadow_find(?encoder.shadow, item.name, item.value, true);
-    if ((mode == REPRESENT_AUTO || mode == REPRESENT_INCREMENTAL) && exact != 0) {
-        val written: usize = encode_integer(exact::u64, 7, 0x80,
+    val found: Match = shadow_find(?encoder.shadow, item.name, item.value);
+    if ((mode == REPRESENT_AUTO || mode == REPRESENT_INCREMENTAL) && found.exact != 0) {
+        val written: usize = encode_integer(found.exact::u64, 7, 0x80,
             ?encoder.output[start], encoder.output_capacity - start);
         if (written == 0) { ret encoder_error(encoder, ERROR_OUTPUT); }
         encoder.output_length = start + written;
@@ -1077,18 +939,17 @@ pub fun encoder_field(encoder: *Encoder, item: field.Field,
         ret Encode{ok: true, written: written, error: ERROR_NONE};
     }
     if (mode == REPRESENT_AUTO) { mode = REPRESENT_WITHOUT; }
-    val name_index: usize = shadow_find(?encoder.shadow, item.name, item.value, false);
-    var prefix:     u8    = 4;
-    var pattern:    u8    = 0;
+    var prefix:  u8 = 4;
+    var pattern: u8 = 0;
     if (mode == REPRESENT_INCREMENTAL) {
         prefix  = 6;
         pattern = 0x40;
     }
     or (mode == REPRESENT_NEVER) { pattern = 0x10; }
-    var written: usize = encode_integer(name_index::u64, prefix, pattern,
+    var written: usize = encode_integer(found.name::u64, prefix, pattern,
         ?encoder.output[start], encoder.output_capacity - start);
     if (written == 0) { ret encoder_error(encoder, ERROR_OUTPUT); }
-    if (name_index == 0) {
+    if (found.name == 0) {
         val amount: usize = encode_string(?encoder.output[start + written],
             encoder.output_capacity - start - written, item.name, use_huffman, true);
         if (amount == 0) {
@@ -1143,6 +1004,23 @@ pub fun encoder_abort(encoder: *Encoder) bool {
     encoder.finished      = true;
     encoder.output_length = 0;
     ret true;
+}
+
+#[testing]
+fun text(value: str) view.View {
+    ret str_view(value);
+}
+
+test static_table__sizes_match_its_strings {
+    var i: usize = 1;
+    for (i < $length_of(STATIC)) {
+        val entry: Entry = STATIC[i];
+        if (entry.name.data[entry.name.len] != 0 || entry.value.data[entry.value.len] != 0
+            || !same(entry.name, text(entry.name.data)) || !same(entry.value, text(entry.value.data))
+            || entry.size != entry_size(entry.name, entry.value)) { ret 1; }
+        i = i + 1;
+    }
+    if (static_entry($length_of(STATIC)).name.len != 0) { ret 2; }
 }
 
 test decoder__rfc_request_sequence {
