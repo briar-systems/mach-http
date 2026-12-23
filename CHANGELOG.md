@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-22
+
+### Changed
+
+- **Breaking:** the std dependency moves to `^11.0.0`, so a project that also depends on std moves with it. Building needs mach 8.23.0 or later.
+- encoding `^0.2.0` is required.
+- The `test/h3-quic` integration project stays on std 10 until mach-quic moves to std 11.
+
 ## [0.26.2] - 2026-12-11
 
 ### Changed

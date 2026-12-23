@@ -145,6 +145,12 @@ fun opened(reason: buffers.Reason) bool {
 }
 
 #[testing]
+fun closed(pool: *buffers.Pool) bool {
+    val released: err[allocator.Error] = buffers.dnit(pool);
+    ret sel released.ok;
+}
+
+#[testing]
 fun granted(got: buffers.Acquired) bool {
     ret sel got.status.ok;
 }
@@ -188,8 +194,8 @@ test grow__live_records_never_move {
         i = i + 1;
     }
     destroy(?records, ?source, ?account);
-    if (records.capacity != 0 || account.held != 0)                                      { ret 9; }
-    if (!opened(buffers.source_account_dnit(?source, ?account)) || !buffers.dnit(?pool)) { ret 10; }
+    if (records.capacity != 0 || account.held != 0)                                { ret 9; }
+    if (!opened(buffers.source_account_dnit(?source, ?account)) || !closed(?pool)) { ret 10; }
     ret 0;
 }
 
@@ -210,7 +216,7 @@ test grow__refused_chunk_leaves_set_unchanged {
     if (granted(refused) || !(sel refused.reason.budget)
         || records.capacity != 4 || records.chunk_count != 1) { ret 5; }
     destroy(?records, ?source, ?account);
-    if (account.held != 0)                                                               { ret 6; }
-    if (!opened(buffers.source_account_dnit(?source, ?account)) || !buffers.dnit(?pool)) { ret 7; }
+    if (account.held != 0)                                                         { ret 6; }
+    if (!opened(buffers.source_account_dnit(?source, ?account)) || !closed(?pool)) { ret 7; }
     ret 0;
 }
