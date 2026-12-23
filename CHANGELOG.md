@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.27.1] - 2026-12-23
+
+### Changed
+
+- Huffman coding and static table lookups in HPACK and QPACK read constant tables (#232).
+- A frame's payload is inspected once and copied as a block, in the http/2 reader and writer (#233).
+- Field names and values are judged by a constant byte set (#234).
+
 ## [0.27.0] - 2026-12-22
 
 ### Changed
