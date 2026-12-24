@@ -9,7 +9,14 @@
 
 ### Changed
 
-- `h3.release_stream` no longer fails while the peer has not acknowledged the stream. The record and its buffers go back at once and `process` settles the transport handle, which takes one of `max_pending_release` (#242). Size that to the streams a peer can have open.
+- `h3.release_stream` no longer fails while the peer has not acknowledged the stream (#242). The buffers go back at once, and the record when `process` finds the transport done with it.
+- **Breaking:** `h3.Config.max_pending_release` and the `pending_release` fields of `h3.Storage` are gone (#244). A stream that waits for the peer's acknowledgment keeps its own record, and rejected ones have eight places in the engine, so an idle connection pays nothing for the streams it could have. A burst of rejections no longer fails the connection.
+- **Breaking:** `h2.process` can return the new `EVENT_BLOCKED`: input waits because its answers have no room until a write completes (#244). Submit the output and call it again on the completion.
+
+### Fixed
+
+- Any number of HTTP/2 streams can be refused, cancelled or time out at once (#244). Their resets shared the control queue, so more than it held failed the connection with ENHANCE_YOUR_CALM. Each now waits in its stream's record.
+- DATA on a refused or unknown HTTP/2 stream is credited back to the connection's window (#244). It used to shrink the window for the rest of the connection.
 
 ## [0.28.0] - 2026-12-24
 

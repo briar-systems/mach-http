@@ -638,7 +638,7 @@ test admission__rejected_request_release_retries_over_driver {
     if (session.count_of(?fabric.server, h3.EVENT_STREAM_ERROR) != 1)    { ret 8; }
     if (app.last_reset_code != h3.H3_REQUEST_REJECTED)                   { ret 9; }
     if (fabric.server.io.blocked_releases == 0)                          { ret 10; }
-    if (fabric.server.engine.pending_release_count != 0)                 { ret 11; }
+    if (fabric.server.engine.releasing_count != 0)                 { ret 11; }
     if (fabric.server.io.close_calls != 0)                               { ret 12; }
     if (!teardown(?fabric))                                              { ret 13; }
     ret 0;
