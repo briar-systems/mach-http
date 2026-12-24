@@ -3112,6 +3112,12 @@ pub fun moved_stream(engine: *Engine) u32 {
     ret stream.id;
 }
 
+# whether `moved_stream` has a stream to name, so a host that waits now leaves
+# work behind. a stream that can send more is `pending_work` instead
+pub fun has_moved(engine: *Engine) bool {
+    ret engine != nil && engine.initialized && engine.lists[LIST_MOVED].head != NO_SLOT;
+}
+
 pub fun offer_data(engine: *Engine, id: u32, input: *u8,
     length: usize, end_stream: bool, now: time.Instant) Offer {
     if (engine == nil || !engine.initialized || (input == nil && length != 0)
@@ -4930,7 +4936,8 @@ test moved_stream__names_finished_responses_once {
         value: view.view("204", 3), sensitive: false};
     if (send_headers(?fixture.engine, 1, ?response[0], 1, true, false).status != OFFER_OUTPUT
         || moved_stream(?fixture.engine) != NO_STREAM || !drain_output(?fixture)
-        || !respond(?fixture, 3) || moved_stream(?fixture.engine) != 1
+        || !respond(?fixture, 3) || !has_moved(?fixture.engine)
+        || moved_stream(?fixture.engine) != 1 || has_moved(?fixture.engine)
         || moved_stream(?fixture.engine) != NO_STREAM) { ret 4; }
     # a stream the host cancels itself is not reported back to it
     if (!cancel_stream(?fixture.engine, 3, H2_CANCEL) || !drain_output(?fixture)

@@ -1047,14 +1047,22 @@ fun moved_unlink[T](engine: *Engine[T], stream: *Stream) {
 
 # the next request stream whose offered output reached the transport, so it can
 # take more or has closed, or that settled what kept it from being released.
-# NO_STREAM for none. no event reports these, so a host asks here instead of
-# polling its streams, and may ignore it. each is named once, and never after it
-# is released
+# NO_STREAM for none. no event reports these, so a host asks here after `process`
+# instead of polling its streams. a response sends one buffer for each offer, so
+# a host with more of a named stream's body offers it at once: until a write is
+# blocked, the transport has nothing to wake it with. each is named once, and
+# never after it is released
 pub fun moved_stream[T](engine: *Engine[T]) u64 {
     if (engine == nil || !engine.initialized || engine.moved_head == NO_SLOT) { ret NO_STREAM; }
     val stream: *Stream = slot_stream[T](engine, engine.moved_head);
     moved_unlink[T](engine, stream);
     ret stream.transport_stream.id;
+}
+
+# whether `moved_stream` has a stream to name, so a host that waits now leaves
+# work behind
+pub fun has_moved[T](engine: *Engine[T]) bool {
+    ret engine != nil && engine.initialized && engine.moved_head != NO_SLOT;
 }
 
 fun output_pending(stream: *Stream) bool {
@@ -3349,8 +3357,9 @@ fun service_ready[T](engine: *Engine[T], blocked: bool, pending: bool) Event {
 # advances the connection and returns at most one event. EVENT_PENDING means
 # work remains that this call's budget did not reach, so call again at once.
 # EVENT_NONE means the transport has no unreported news, no peer stream is
-# waiting to be accepted and no stream is queued, so the host may wait for
-# transport or application news. EVENT_MEMORY_BLOCKED means something waits for
+# waiting to be accepted and no stream is queued, so once `moved_stream` has
+# none to name the host may wait for transport or application news.
+# EVENT_MEMORY_BLOCKED means something waits for
 # memory the source refused, which the account's wake-up or a released stream
 # provides: a peer stream to be placed, a critical stream to be read, or a
 # field section or its acknowledgment. EVENT_BLOCKED means only output is
@@ -5369,6 +5378,56 @@ test moved_stream__names_drained_output_once {
     note_moved[TestTransport](?fixture.engine, stream_for[TestTransport](?fixture.engine, 0));
     if (!release_stream[TestTransport](?fixture.engine, 0, request.generation)
         || moved_stream[TestTransport](?fixture.engine) != NO_STREAM) { ret 6; }
+    ret 0;
+}
+
+# a response longer than the output buffer goes on for as long as the transport
+# takes it, with no news from the transport between the pieces
+test moved_stream__response_fills_transport_in_one_turn {
+    var fixture: Fixture;
+    if (!make_fixture(?fixture, SERVER, test_config())
+        || server_handshake(?fixture).kind != EVENT_SETTINGS) { ret 1; }
+    var request_bytes:  [16]u8;
+    val request_length: usize     = static_request(?request_bytes[0], 16);
+    val wire:           *TestWire = peer_stream(?fixture, 0, ?request_bytes[0],
+        request_length, true);
+    if (wire == nil) { ret 2; }
+    val request: Event            = drive(?fixture, EVENT_REQUEST_HEADERS, 32);
+    val service: exchange.Service = exchange.Service{ctx: nil, serve: test_service};
+    var storage: ExchangeMemory;
+    if (!make_exchange(?storage, request.generation, 0)
+        || !bind_exchange[TestTransport](?fixture.engine, 0, ?storage.exchange)
+        || !release_event[TestTransport](?fixture.engine, 0, request.generation)
+        || dispatch[TestTransport](?fixture.engine, 0, ?service) != exchange.SERVICE_COMPLETE
+        || drive(?fixture, EVENT_STREAM_END, 32).stream_id != 0) { ret 3; }
+    for (process[TestTransport](?fixture.engine).kind == EVENT_PENDING) {}
+    var response: [1]field.Field;
+    response[0] = field.Field{name: view.view(":status", 7),
+        value: view.view("200", 3), sensitive: false};
+    if (send_headers[TestTransport](?fixture.engine, 0, ?response[0], 1, false,
+        false).status != OFFER_OUTPUT) { ret 4; }
+    var piece: [64]u8;
+    var sent:  usize = 0;
+    val news:  usize = fixture.io.signal_count;
+    for (sent < 40) {
+        if (process[TestTransport](?fixture.engine).kind != EVENT_NONE
+            || !has_moved[TestTransport](?fixture.engine)
+            || moved_stream[TestTransport](?fixture.engine) != 0
+            || has_moved[TestTransport](?fixture.engine)) { ret 5; }
+        wire.output_length = 0;
+        if (offer_data[TestTransport](?fixture.engine, 0, ?piece[0], 64, false).consumed != 64) {
+            ret 6;
+        }
+        sent = sent + 1;
+    }
+    if (fixture.io.signal_count != news) { ret 7; }
+    # a full transport ends it, and its news starts it again
+    wire.write_blocked = true;
+    if (process[TestTransport](?fixture.engine).kind != EVENT_BLOCKED
+        || has_moved[TestTransport](?fixture.engine)) { ret 8; }
+    wire_unblock(?fixture.io, wire);
+    if (process[TestTransport](?fixture.engine).kind != EVENT_NONE
+        || moved_stream[TestTransport](?fixture.engine) != 0) { ret 9; }
     ret 0;
 }
 
