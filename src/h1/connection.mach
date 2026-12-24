@@ -837,8 +837,9 @@ pub fun enqueue_request(engine: *Engine, version: message.Version,
 }
 
 # the status a rejected request head is answered with: 414 for a request line
-# or target past its limit, 431 for a field section past its limits, and 400
-# for anything else the request line or fields got wrong
+# or target past its limit, 431 for a field section past its limits, 413 for a
+# declared body past its limit, and 400 for anything else the request line or
+# fields got wrong
 fun rejection_status(error: parser.Error) status.Status {
     if (error == parser.ERROR_START_LINE_LIMIT || error == parser.ERROR_TARGET_LIMIT) {
         ret status.URI_TOO_LONG;
@@ -847,6 +848,7 @@ fun rejection_status(error: parser.Error) status.Status {
         || error == parser.ERROR_STORAGE_LIMIT) {
         ret status.REQUEST_HEADER_FIELDS_TOO_LARGE;
     }
+    if (error == parser.ERROR_BODY_LIMIT) { ret status.CONTENT_TOO_LARGE; }
     ret status.BAD_REQUEST;
 }
 
@@ -3005,6 +3007,8 @@ test rejection__status_follows_the_failure {
         != status.URI_TOO_LONG) { ret 6; }
     if (rejected_with("GET /a HTTP/1.1\r\nX: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n\r\n")
         != status.REQUEST_HEADER_FIELDS_TOO_LARGE) { ret 7; }
+    if (rejected_with("POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 1025\r\n\r\n")
+        != status.CONTENT_TOO_LARGE) { ret 8; }
     ret 0;
 }
 

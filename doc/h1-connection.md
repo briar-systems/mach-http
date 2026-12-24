@@ -136,6 +136,7 @@ owes the peer:
 | --- | --- |
 | `ERROR_START_LINE_LIMIT`, `ERROR_TARGET_LIMIT` | 414 |
 | `ERROR_HEADER_LINE_LIMIT`, `ERROR_HEADER_BYTES_LIMIT`, `ERROR_STORAGE_LIMIT` | 431 |
+| `ERROR_BODY_LIMIT` | 413 |
 | anything else | 400 |
 
 The rest of the input cannot be framed, so the engine stops reading, discards what

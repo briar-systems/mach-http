@@ -5,6 +5,7 @@
 ### Fixed
 
 - An `h3` server reports a request whose body is over `messages.request_body.max_bytes`, declared or received, as `h2` does (#268). It reset the stream, so a host could never answer 413. The host's body reader enforces the limit. A response a client receives is still bounded by the engine.
+- An `h1` server names 413 and not 400 for a request that declares more than `parser.max_body_bytes` (#268).
 - An `h1` server that drains more than `max_drain_bytes` of an unread body gives the body up and closes after the response (#268). It failed the connection, and a response that had not left was lost.
 
 ## [0.29.4] - 2026-12-24
