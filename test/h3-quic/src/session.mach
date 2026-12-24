@@ -10,8 +10,6 @@ use http.core.message;
 use http.core.method;
 use http.core.target;
 use h3: http.h3.connection;
-use http.h3.frame;
-use http.h3.qpack;
 use qt: quic.transport;
 
 use std.allocator;
@@ -36,38 +34,18 @@ pub val EVENT_KINDS: usize = 18;
 pub def HandlerFun: fun(ptr, h3.Event) bool;
 
 pub rec Session {
-    io:                  adapter.Adapter;
-    scope:               cancel.Scope;
-    backing:             allocator.Allocator;
-    pool:                buffers.Pool;
-    source:              buffers.Source;
-    account:             buffers.Account;
-    pending:             [4]h3.StreamHandle;
-    control_read:        [192]u8;
-    control_settings:    [5]frame.Setting;
-    encoder_read:        [192]u8;
-    encoder_encoded:     [128]u8;
-    encoder_scratch:     [256]u8;
-    decoder_read:        [192]u8;
-    decoder_encoded:     [128]u8;
-    inbound_entries:     [8]qpack.Entry;
-    inbound_storage:     [256]u8;
-    inbound_scratch:     [256]u8;
-    inbound_sections:    [8]qpack.Section;
-    inbound_references:  [64]qpack.Reference;
-    outbound_entries:    [8]qpack.Entry;
-    outbound_storage:    [256]u8;
-    outbound_scratch:    [256]u8;
-    outbound_sections:   [8]qpack.Section;
-    outbound_references: [64]qpack.Reference;
-    control_queue:       [256]u8;
-    encoder_queue:       [256]u8;
-    decoder_queue:       [256]u8;
-    engine:              h3.Engine[adapter.Adapter];
-    handler:             HandlerFun;
-    context:             ptr;
-    counts:              [18]usize;
-    rejected:            usize;
+    io:       adapter.Adapter;
+    scope:    cancel.Scope;
+    backing:  allocator.Allocator;
+    pool:     buffers.Pool;
+    source:   buffers.Source;
+    account:  buffers.Account;
+    pending:  [4]h3.StreamHandle;
+    engine:   h3.Engine[adapter.Adapter];
+    handler:  HandlerFun;
+    context:  ptr;
+    counts:   [18]usize;
+    rejected: usize;
 }
 
 pub fun session_config() h3.Config {
@@ -93,6 +71,9 @@ pub fun session_config() h3.Config {
     configured.messages.max_informational              = 2;
     configured.read_bytes                              = 192;
     configured.output_bytes                            = 384;
+    configured.critical_bytes                          = 192;
+    configured.encoder_queue_bytes                     = 256;
+    configured.decoder_queue_bytes                     = 256;
     configured.initial_streams                         = 4;
     ret configured;
 }
@@ -122,27 +103,6 @@ pub fun session_clean(session: *Session) bool {
     ret session.account.used[0] == 0;
 }
 
-fun critical_memory(session: *Session) h3.CriticalMemory {
-    var control: h3.StreamMemory;
-    control.read             = ?session.control_read[0];
-    control.read_capacity    = 192;
-    control.settings         = ?session.control_settings[0];
-    control.setting_capacity = 5;
-    var encoder: h3.StreamMemory;
-    encoder.read             = ?session.encoder_read[0];
-    encoder.read_capacity    = 192;
-    encoder.encoded          = ?session.encoder_encoded[0];
-    encoder.encoded_capacity = 128;
-    encoder.scratch          = ?session.encoder_scratch[0];
-    encoder.scratch_capacity = 256;
-    var decoder: h3.StreamMemory;
-    decoder.read             = ?session.decoder_read[0];
-    decoder.read_capacity    = 192;
-    decoder.encoded          = ?session.decoder_encoded[0];
-    decoder.encoded_capacity = 128;
-    ret h3.CriticalMemory{control: control, encoder: encoder, decoder: decoder};
-}
-
 pub fun make_session(session: *Session,
     driver: *qt.Driver[loopback.Core], clock: *u64,
     role: h3.Role, configured: h3.Config) bool {
@@ -157,24 +117,8 @@ pub fun start_session(session: *Session,
     driver: *qt.Driver[loopback.Core], clock: *u64,
     role: h3.Role, configured: h3.Config) bool {
     val storage: h3.Storage = h3.Storage{
-        source:                      ?session.source, account: ?session.account,
-        critical:                    critical_memory(session),
-        pending_release:             ?session.pending[0], pending_release_capacity: 4,
-        inbound_entries:             ?session.inbound_entries[0], inbound_entry_capacity: 8,
-        inbound_storage:             ?session.inbound_storage[0], inbound_storage_capacity: 256,
-        inbound_scratch:             ?session.inbound_scratch[0], inbound_scratch_capacity: 256,
-        inbound_sections:            ?session.inbound_sections[0], inbound_section_capacity: 8,
-        inbound_references:          ?session.inbound_references[0],
-        inbound_reference_capacity:  64,
-        outbound_entries:            ?session.outbound_entries[0], outbound_entry_capacity: 8,
-        outbound_storage:            ?session.outbound_storage[0], outbound_storage_capacity: 256,
-        outbound_scratch:            ?session.outbound_scratch[0], outbound_scratch_capacity: 256,
-        outbound_sections:           ?session.outbound_sections[0], outbound_section_capacity: 8,
-        outbound_references:         ?session.outbound_references[0],
-        outbound_reference_capacity: 64,
-        control_queue:               ?session.control_queue[0], control_queue_capacity: 256,
-        encoder_queue:               ?session.encoder_queue[0], encoder_queue_capacity: 256,
-        decoder_queue:               ?session.decoder_queue[0], decoder_queue_capacity: 256
+        source:          ?session.source, account: ?session.account,
+        pending_release: ?session.pending[0], pending_release_capacity: 4,
     };
     val transport: h3.Transport[adapter.Adapter] = adapter.bind(
         ?session.io, driver, clock);

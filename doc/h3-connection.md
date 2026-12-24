@@ -2,8 +2,8 @@
 
 `http.h3.connection.Engine[T]` binds the HTTP/3 frame and QPACK codecs to a
 bounded QUIC stream adapter. It never allocates, and owns no packet, recovery,
-TLS, socket, or QUIC connection state. Stream records and request buffers are
-borrowed from a `std.memory.buffers` account.
+TLS, socket, or QUIC connection state. Every buffer is borrowed from a
+`std.memory.buffers` account while there is something to put in it.
 
 ## QUIC boundary
 
@@ -26,7 +26,7 @@ This distinction is required for QPACK-blocked field sections and application-he
 DATA. An adapter that grants credit during `read` does not satisfy this contract.
 
 Writes copy every accepted byte before returning. Partial acceptance leaves the
-remaining bytes in the stream's caller-owned output buffer. HTTP retains no
+remaining bytes in the stream's output buffer. HTTP retains no
 application payload pointer across the adapter call. A write status answers
 whether the call made progress, not whether the whole offer was taken: any
 accepted byte is reported as success with the accepted count, and a blocked
@@ -98,39 +98,44 @@ without changing stream delivery or credit ownership.
 
 ## Memory and limits
 
-`Storage` is caller storage for per-connection state:
+`Storage` is what the caller lends for the connection's life:
 
-- both QPACK tables with their arenas and scratch, and the outstanding section and
-  reference arrays
-- the three local critical-stream queues
-- the pending-release array, which holds handles whose release the transport has not
-  yet completed
-- a `CriticalMemory`, which the peer's control, QPACK encoder, and QPACK decoder
-  streams read through
 - a `std.memory.buffers.Source` and the connection's open account on it, both of
   which must outlive the engine
-
-Each critical stream uses only the buffers its kind needs:
-
-| Stream | Buffers |
-| --- | --- |
-| control | `read`, and `settings` for at least `frames.max_settings` entries |
-| QPACK encoder | `read`, `encoded` for an inbound instruction, `scratch` for twice an inbound field |
-| QPACK decoder | `read`, and `encoded` for an outbound instruction |
+- the pending-release array, which holds handles whose release the transport has not
+  yet completed
 
 Everything else is borrowed from the account. `Config` sizes it:
 
 | Memory | Size | Held | Lane |
 | --- | --- | --- | --- |
 | stream records and the index | `initial_streams` records at first, then doubling | from `init` until `destroy`, growing up to `max_requests + max_peer_unidirectional` | `connection_lane` |
-| request set | `read_bytes`, `output_bytes`, and the encoded section, fields, strings, scratch, and references from the QPACK limits | from stream allocation until `release_stream`, or until `destroy` if it was never released | `stream_lane` |
+| request set | `read_bytes`, `output_bytes`, and the encoded section, fields, strings, scratch, and references from the QPACK limits, and the stream's request state | from stream allocation until `release_stream`, or until `destroy` if it was never released | `stream_lane` |
+| dynamic table, one per direction | `max_table_capacity` bytes twice, an entry per 32 of them, and `max_outstanding_sections` sections with `max_references` references | while the table has an entry or a section is outstanding | `connection_lane` |
+| the peer's control stream | `critical_bytes`, and `frames.max_settings` settings until SETTINGS arrived | from input arriving until all of it is parsed | `connection_lane` |
+| the peer's QPACK encoder stream | `critical_bytes`, `max_instruction_bytes`, and twice `max_field_bytes` | the same, and while an instruction is incomplete | `connection_lane` |
+| the peer's QPACK decoder stream | `critical_bytes` and `max_instruction_bytes` | the same | `connection_lane` |
+| encoder and decoder queue | `encoder_queue_bytes`, `decoder_queue_bytes` | from the 65th queued byte until the transport took them all | `connection_lane` |
+
+An idle connection whose tables are empty holds its stream records and index and
+nothing else. A peer that never uses the dynamic table never costs one. Each of the
+engine's own critical streams queues up to 64 bytes inside the engine, which covers
+everything the control stream ever sends and the feedback most connections do. A
+table that empties, after a capacity of zero, gives its memory back and keeps its
+insert count.
 
 `init` takes the first record chunk and its index, and a refusal there fails `init`.
-At `config_default` an idle engine holds 12,544 bytes on x86_64: eight 1,536-byte
-records and a 16-entry index. A request set is 217,808 bytes. Records live in
+At `config_default` an idle engine holds 8,256 bytes on x86_64: eight 1,000-byte
+records and a 16-entry index. A request set is 218,160 bytes. Records live in
 `http.core.records` chunks, so a record never moves once handed out. When the table
 grows, the index is rebuilt at the new size. The table never shrinks while the
 connection lives.
+
+`connection_footprint(source, configured)` is the most `source` charges the
+connection lane at once, with every row above at its peak. A lane with this budget
+only ever waits for the pool. A smaller one can leave a critical stream waiting for
+memory that only its own connection holds, which nothing wakes. It is 0 for a config
+`init` would refuse and for a source that would refuse one of the buffers.
 
 `request_requests(configured, out)` writes the `REQUEST_BUFFERS` requests a request
 set is acquired with, the same table `acquire_request_memory` reads.
@@ -142,11 +147,10 @@ refuse the set. A host sizing lane budgets or admission limits should use the
 footprint, not the sum of the requests, since a pool with size classes charges each
 chunk its class.
 
-A peer unidirectional stream borrows no buffer. Until its type is known it reads one
-byte at a time into its own record, so no frame byte arrives before the stream is
-classified. A critical stream then reads through its `CriticalMemory`. A stream of an
-unknown type is drained through a 64-byte buffer inside the engine, and its bytes
-are credited in the same call that reads them.
+Until the type of a peer unidirectional stream is known it reads one byte at a time
+into its own record, so no frame byte arrives before the stream is classified. A
+stream of an unknown type is drained through a 64-byte buffer inside the engine, and
+its bytes are credited in the same call that reads them.
 
 A refusal never fails the connection:
 
@@ -156,11 +160,20 @@ A refusal never fails the connection:
   `NO_STREAM` before any transport stream is opened.
 - A peer unidirectional stream may be critical, so a refused record does not refuse
   it. The engine parks the accepted handle and accepts nothing else. The stream stays
-  unread in the transport. `process` returns `EVENT_MEMORY_BLOCKED` and places the
-  stream once a record is free. If the pool was exhausted, or its backing refused,
-  the account is registered for one wake-up. After the source reports it ready, call
-  `process`. A refusal against the account's own lane budget ends when this
-  connection releases a stream.
+  unread in the transport.
+- A critical stream that is refused its buffers, or the table an insert goes into,
+  stays unread and uncredited, so QUIC flow control holds the peer.
+- A field section that uses the dynamic table waits undecoded for the table's memory.
+- An acknowledgment or cancellation the decoder queue has no memory for stays owed by
+  its stream, which reads nothing more, and `release_stream` answers false until it is
+  queued. A request to reject is parked like a refused unidirectional stream.
+- `insert_qpack` and `set_qpack_capacity` answer false and change nothing.
+
+While anything waits, `process` returns `EVENT_MEMORY_BLOCKED` once no other work
+remains, and every call tries what waits again. Requests that need no refused buffer
+go on. If the pool was exhausted, or its backing refused, the account is registered
+for one wake-up. After the source reports it ready, call `process`. A refusal against
+the account's own lane budget ends when this connection gives memory back.
 
 A request holds its record and set until `release_stream`, closed or not. Request
 admission and `open_request` therefore also stop once `max_requests` sets are held.
@@ -183,7 +196,7 @@ empty. The QUIC connection is not pooled, only the storage.
 
 The caller zero-initializes `Engine` and codec records before their first
 initialization. `init` validates every configured table, section, queue, critical
-buffer, and request size before the engine becomes live. Closed streams keep their
+stream, and request size before the engine becomes live. Closed streams keep their
 generation until `release_stream` succeeds, and reuse then advances the generation.
 
 `max_requests` and `max_peer_unidirectional` are enforced independently. A request
@@ -248,8 +261,8 @@ Every per-event path costs O(streams with news), not O(stream capacity).
   not reach. Call `process` again at once. This covers a queue still holding
   streams, a readiness backlog the 64-report budget did not drain, and a peer
   stream just accepted when another may be waiting.
-- `EVENT_MEMORY_BLOCKED`: a parked peer stream waits for a record. Wait for the
-  account's wake-up, a released stream, or transport news.
+- `EVENT_MEMORY_BLOCKED`: something waits for memory the source refused, as above.
+  Wait for the account's wake-up, a released stream, or transport news.
 - `EVENT_BLOCKED`: nothing remains but output the transport refused. Wait for
   transport news.
 - `EVENT_NONE`: the last `ready` returned EMPTY, `accept` had nothing, and the

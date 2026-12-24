@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** the HTTP/3 engine borrows the peer's critical stream buffers, both QPACK dynamic tables with their sections, and the instruction queues from `h3.Storage.source` on `connection_lane`, and gives them back when they hold nothing (#239). `h3.Storage` keeps `source`, `account` and `pending_release`, and `CriticalMemory` is gone. An idle connection with empty tables holds only its stream records and index. A refused buffer is back pressure: the stream waits unread and `process` returns `EVENT_MEMORY_BLOCKED`.
+- **Breaking:** `h3.Config` has `critical_bytes`, `encoder_queue_bytes` and `decoder_queue_bytes`, which size what `Storage` used to (#239).
+- An HTTP/3 stream record is 1,000 bytes instead of 1,536 (#239). A request's field decoder and held headers live in its request set, so `REQUEST_BUFFERS` is 8.
+
+### Added
+
+- `h3.connection_footprint` measures the most a connection borrows on `connection_lane`, for sizing its budget (#239).
+- A QPACK dynamic table and its outstanding sections can be opened without memory: `qpack.table_open`, `table_bind`, `table_unbind`, `table_entries`, `sections_open`, `sections_bind` and `sections_unbind`. `encoder_stream_inserts` and `field_decoder_dynamic` tell when they need it (#239).
+
 ## [0.27.1] - 2026-12-23
 
 ### Changed
