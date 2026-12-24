@@ -278,6 +278,11 @@ That is O(1) and resets the stream immediately. `tick` is the fallback for scope
 cancelled elsewhere, such as a parent scope, and costs O(bound requests), so it
 belongs on a timer rather than on every event.
 
+A server that has sent its whole response need not wait for the rest of the
+request. `stop_receiving` with `H3_NO_ERROR` ends the peer's side alone, and the
+response still leaves. A client may otherwise stop sending without ending its
+stream, and wait for the server to say so.
+
 GOAWAY handling, connection failure, and `destroy` still walk the stream table.
 Each runs at most once per connection.
 
