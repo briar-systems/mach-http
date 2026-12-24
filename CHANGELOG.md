@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.29.4] - 2026-12-24
+
 ### Added
 
 - `h2.connection.keep_data` moves a DATA event the host cannot use yet into a buffer of its stream, so one slow reader no longer stops the connection's other streams (#264). `arrived_data`, `read_data` and `skip_data` tell, read and drop what a stream has received. `Config.data_lane` is the budget lane the buffers are charged on, 0 by default.
