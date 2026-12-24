@@ -948,7 +948,10 @@ fun index_size(slots: usize) usize {
 fun prepare_slot(engine: *Engine, slot: usize) {
     val stream:  *Stream = slot_stream(engine, slot);
     var unbound: StreamMemory;
-    stream.memory = unbound;
+    stream.memory      = unbound;
+    stream.kept_first  = nil;
+    stream.kept_last   = nil;
+    stream.kept_length = 0;
     reset_stream(stream);
     stream.slot           = slot;
     stream.index_position = NO_SLOT;
@@ -3793,6 +3796,36 @@ rec Fixture {
     engine:                Engine;
 }
 
+# what a chunk that served another connection holds, so a test fails on memory
+# the engine takes for clean
+#[testing]
+fun soil(chunk: buffers.Chunk) {
+    memory.raw_fill(chunk.data, 0xa5, chunk.bytes);
+}
+
+#[testing]
+fun soiled_acquire(ctx: ptr, account: *buffers.Account, request: buffers.Request,
+    register: bool) buffers.Acquired {
+    var clean: buffers.Source   = buffers.source(ctx::*buffers.Pool);
+    val got:   buffers.Acquired = buffers.source_acquire(?clean, account, request, register);
+    if (granted(got)) { soil(got.chunk); }
+    ret got;
+}
+
+#[testing]
+fun soiled_acquire_n(ctx: ptr, account: *buffers.Account, requests: *buffers.Request,
+    count: usize, chunks: *buffers.Chunk, register: bool) buffers.Acquired {
+    var clean: buffers.Source   = buffers.source(ctx::*buffers.Pool);
+    val got:   buffers.Acquired = buffers.source_acquire_n(?clean, account, requests, count,
+        chunks, register);
+    var i: usize = 0;
+    for (granted(got) && i < count) {
+        soil(chunks[i]);
+        i = i + 1;
+    }
+    ret got;
+}
+
 # a std pool. with no size classes every chunk is exactly its request rounded to
 # 16 bytes, so the account's `held` counts bytes exactly
 #[testing]
@@ -3806,7 +3839,9 @@ fun make_buffers(fixture: *Fixture, classes: *buffers.ClassConfig, class_count: 
     config.global_budget = 1 << 26;
     config.initial_slots = 16;
     if (!buffers.init(?fixture.pool, config, ?fixture.backing)) { ret false; }
-    fixture.source = buffers.source(?fixture.pool);
+    fixture.source              = buffers.source(?fixture.pool);
+    fixture.source.fn_acquire   = soiled_acquire;
+    fixture.source.fn_acquire_n = soiled_acquire_n;
     var budgets: buffers.Budgets;
     budgets.lanes    = 2;
     budgets.bytes[0] = 1 << 25;
