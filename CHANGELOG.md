@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- `h2.connection.keep_data` moves a DATA event the host cannot use yet into a buffer of its stream, so one slow reader no longer stops the connection's other streams (#264). `arrived_data`, `read_data` and `skip_data` tell, read and drop what a stream has received. `Config.data_lane` is the budget lane the buffers are charged on, 0 by default.
+- `h2.connection.stop_receiving` asks a client to stop a request body nobody reads, once the response has left (#265). It sends RST_STREAM with NO_ERROR and leaves the exchange alone.
+
 ## [0.29.3] - 2026-12-24
 
 ### Added

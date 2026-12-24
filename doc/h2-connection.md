@@ -23,6 +23,7 @@ Everything else is borrowed from the account. `Config` sizes it:
 | --- | --- | --- | --- |
 | stream records and the index | `initial_streams` records at first, then doubling | from `init` until `destroy`, growing up to `max_streams` | `connection_lane` |
 | stream decoder set | encoded block, fields, strings, and pending entries from `Config.hpack` | from stream allocation until `release_stream` | `stream_lane` |
+| kept data | 4 KiB for a body that fits, or 16 KiB at a time | from `keep_data` until it is read, skipped, or its stream released | `data_lane` |
 | write buffer | `write_bytes`, or `batch_bytes` once it has grown | while output is staged or in flight | `connection_lane` |
 | frame payload | `frame_payload_bytes` | while a frame's payload is copied, and until a DATA event it backs is consumed | `connection_lane` |
 | encoder output and pending entries | from `Config.hpack` | from `send_headers` or `send_push_promise` until the block's last frame is staged | `connection_lane` |
@@ -275,6 +276,10 @@ A host that cancels an exchange scope it owns must call `cancel_stream` for that
 stream. The call is O(1). It queues RST_STREAM, cancels the bound exchange, and
 closes the stream. The engine cannot learn about a scope change any other way.
 
+A server that has sent a complete response while its client still sends the body
+calls `stop_receiving` with `H2_NO_ERROR`. The client is told to stop, what had
+arrived unread is dropped, and the exchange is left as it is.
+
 `tick` is only the fallback for scopes cancelled elsewhere. It walks the exchange
 list, which costs O(open exchange-bound streams), and it reports the first
 cancelled one, after any expired deadline. Call it from a timer, not once per event.
@@ -337,8 +342,16 @@ live stream using signed windows and fail before exceeding the protocol range.
 `Config.connection_window_size` expands the connection receive window with an
 initial WINDOW_UPDATE. It and every stream receive window are hard budgets. Incoming
 DATA charges both windows including padding. Only bytes returned through
-`consume_data`, plus padding consumed by the engine, become eligible for a later
-WINDOW_UPDATE.
+`consume_data`, `read_data` or `skip_data`, plus padding consumed by the engine,
+become eligible for a later WINDOW_UPDATE.
+
+The engine reads nothing more while a DATA event is held. A host whose service
+is not ready for the bytes calls `keep_data`, which moves them into a buffer of
+their stream, and the engine reads on for the other streams. `read_data` copies
+out what a stream has received, kept bytes first, `arrived_data` counts it, and
+`skip_data` drops it. A stream never keeps more than its window, and releasing it
+gives the connection's window back what nobody read, a held DATA event with it. Where the account has no
+room, `keep_data` answers false and the rest of the event stays held.
 
 ## Streams and exchanges
 
