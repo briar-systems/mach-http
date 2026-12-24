@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- `h2.moved_stream` and `h3.moved_stream` name the streams an engine moved without an event, once each: a response whose last frame left, and over HTTP/3 also output that reached the transport (#242). A host can act on them instead of polling every stream.
+- `h2.connection_footprint` measures the most a connection borrows on `connection_lane`, like its HTTP/3 counterpart (#242).
+
+### Changed
+
+- `h3.release_stream` no longer fails while the peer has not acknowledged the stream. The record and its buffers go back at once and `process` settles the transport handle, which takes one of `max_pending_release` (#242). Size that to the streams a peer can have open.
+
 ## [0.28.0] - 2026-12-24
 
 ### Changed

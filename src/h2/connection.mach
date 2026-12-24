@@ -165,7 +165,8 @@ val LIST_WRITABLE: usize = 1;
 val LIST_EXCHANGE: usize = 2;
 val LIST_REQUEST:  usize = 3;
 val LIST_STALL:    usize = 4;
-val LIST_COUNT:    usize = 5;
+val LIST_MOVED:    usize = 5;
+val LIST_COUNT:    usize = 6;
 
 pub rec Settings {
     header_table_size:       u32;
@@ -274,6 +275,7 @@ pub rec Stream {
     pending_reset:            u32;
     reset_code:               u32;
     live:                     bool;
+    moved:                    bool;
     slot:                     usize;
     index_position:           usize;
     next_free:                usize;
@@ -577,6 +579,7 @@ fun reset_stream(stream: *Stream) {
     stream.pending_reset            = H2_NO_ERROR;
     stream.reset_code               = H2_NO_ERROR;
     stream.live                     = false;
+    stream.moved                    = false;
 }
 
 fun next_generation(engine: *Engine) u64 {
@@ -740,6 +743,46 @@ pub fun stream_footprint(source: *buffers.Source, configured: Config) usize {
         i     = i + 1;
     }
     ret total;
+}
+
+# the most bytes `source` charges a connection on `connection_lane` at once:
+# every stream record with its index, a write buffer, a payload buffer and one
+# header block being encoded. a lane with this budget only ever waits for the
+# pool. 0 for a config or source the buffers cannot come from
+pub fun connection_footprint(source: *buffers.Source, configured: Config) usize {
+    if (source == nil || !config_valid(configured)) { ret 0; }
+    val lane:  u8 = configured.connection_lane;
+    var shape: records.Records;
+    if (!records.make(?shape, $size_of(Stream), first_streams(configured))) { ret 0; }
+    var none:  buffers.Chunk;
+    var total: usize = 0;
+    var old:   usize = 0;
+    for (shape.capacity < configured.max_streams) {
+        old = shape.capacity;
+        val next: buffers.Request = records.next_request(?shape, lane);
+        if (!measured(source, next, ?total)) { ret 0; }
+        records.attach(?shape, none);
+    }
+    # the last growth holds the old index beside the new one
+    if (!measured(source, buffer_request(index_bytes(index_size(shape.capacity)), 0, lane), ?total)
+        || (old != 0
+        && !measured(source, buffer_request(index_bytes(index_size(old)), 0, lane), ?total))
+        || !measured(source, buffer_request(configured.write_bytes, 0, lane), ?total)
+        || !measured(source, buffer_request(configured.frame_payload_bytes, 0, lane), ?total)
+        || !measured(source, buffer_request(configured.hpack.max_encoded_block_bytes, 0, lane),
+        ?total)
+        || !measured(source, buffer_request(configured.hpack.max_header_count
+        * $size_of(hpack.Entry), 0, lane), ?total)) { ret 0; }
+    ret total;
+}
+
+# adds what `source` charges for a request to `total`, or answers false when it
+# would refuse it
+fun measured(source: *buffers.Source, request: buffers.Request, total: *usize) bool {
+    if (request.bytes == 0) { ret false; }
+    val bytes: usize = buffers.source_measure(source, request);
+    @total = @total + bytes;
+    ret bytes != 0;
 }
 
 # a stream's decoder set, all or nothing. a refusal refuses only the stream and
@@ -1054,6 +1097,7 @@ fun refresh_stream(engine: *Engine, stream: *Stream) {
     list_set(engine, LIST_WINDOW, stream, window_owed(engine, stream));
     list_set(engine, LIST_WRITABLE, stream, schedulable(stream));
     list_set(engine, LIST_EXCHANGE, stream, exchange_tracked(stream));
+    list_set(engine, LIST_MOVED, stream, stream.live && stream.moved);
     timed_set(engine, LIST_REQUEST, stream, peer_owes(stream),
         engine.configured.request_timeout_ns);
     timed_set(engine, LIST_STALL, stream, send_stalled(stream),
@@ -1170,9 +1214,13 @@ fun mark_closed(engine: *Engine, stream: *Stream) {
 }
 
 fun close_local_side(engine: *Engine, stream: *Stream) {
-    if (stream.state == STREAM_OPEN)               { stream.state = STREAM_HALF_CLOSED_LOCAL; }
-    or (stream.state == STREAM_HALF_CLOSED_REMOTE) { mark_closed(engine, stream); }
-    or (stream.state == STREAM_RESERVED_LOCAL)     { stream.state = STREAM_HALF_CLOSED_REMOTE; }
+    if (stream.state == STREAM_OPEN) { stream.state = STREAM_HALF_CLOSED_LOCAL; }
+    or (stream.state == STREAM_HALF_CLOSED_REMOTE) {
+        # its last frame has left, which no event reports
+        stream.moved = true;
+        mark_closed(engine, stream);
+    }
+    or (stream.state == STREAM_RESERVED_LOCAL) { stream.state = STREAM_HALF_CLOSED_REMOTE; }
     refresh_stream(engine, stream);
 }
 
@@ -3051,6 +3099,19 @@ pub fun writable_stream(engine: *Engine) u32 {
     ret selected.id;
 }
 
+# the next stream that closed because its last frame was written, or NO_STREAM.
+# no event reports that, so a host asks here instead of polling its streams, and
+# may ignore it. each is named once, and never after it is released
+pub fun moved_stream(engine: *Engine) u32 {
+    if (engine == nil || !engine.initialized || engine.lists[LIST_MOVED].head == NO_SLOT) {
+        ret NO_STREAM;
+    }
+    val stream: *Stream = visit(engine, engine.lists[LIST_MOVED].head);
+    stream.moved = false;
+    refresh_stream(engine, stream);
+    ret stream.id;
+}
+
 pub fun offer_data(engine: *Engine, id: u32, input: *u8,
     length: usize, end_stream: bool, now: time.Instant) Offer {
     if (engine == nil || !engine.initialized || (input == nil && length != 0)
@@ -4842,6 +4903,63 @@ test stream_records__grow_in_place_and_index_follows {
         if (first[i].live && stream_for(?fixture.engine, first[i].id) != first[i]) { ret 8; }
         i = i + 1;
     }
+    ret 0;
+}
+
+test moved_stream__names_finished_responses_once {
+    var fixture: Fixture;
+    if (!served_handshake(?fixture)) { ret 1; }
+    var block:   [6]u8;
+    var storage: [2]ExchangeMemory;
+    request_block(?block[0]);
+    var i: usize = 0;
+    for (i < 2) {
+        val id:       u32   = 1 + 2 * i::u32;
+        val reported: Event = receive_frame(?fixture, frame.FRAME_HEADERS,
+            frame.FLAG_END_HEADERS | frame.FLAG_END_STREAM, id, ?block[0], 6);
+        if (reported.kind != EVENT_REQUEST_HEADERS
+            || !make_exchange(?storage[i], reported.generation, id)
+            || !bind_exchange(?fixture.engine, id, ?storage[i].exchange)
+            || !release_event(?fixture.engine, id, reported.generation)) { ret 2; }
+        i = i + 1;
+    }
+    if (moved_stream(?fixture.engine) != NO_STREAM) { ret 3; }
+    # an end of stream is news, and headers with a body to follow are not
+    var response: [1]field.Field;
+    response[0] = field.Field{name: view.view(":status", 7),
+        value: view.view("204", 3), sensitive: false};
+    if (send_headers(?fixture.engine, 1, ?response[0], 1, true, false).status != OFFER_OUTPUT
+        || moved_stream(?fixture.engine) != NO_STREAM || !drain_output(?fixture)
+        || !respond(?fixture, 3) || moved_stream(?fixture.engine) != 1
+        || moved_stream(?fixture.engine) != NO_STREAM) { ret 4; }
+    # a stream the host cancels itself is not reported back to it
+    if (!cancel_stream(?fixture.engine, 3, H2_CANCEL) || !drain_output(?fixture)
+        || moved_stream(?fixture.engine) != NO_STREAM) { ret 5; }
+    ret 0;
+}
+
+test memory__connection_footprint_covers_peak {
+    var fixture: Fixture;
+    if (!make_fixture(?fixture, CLIENT, sized_config(40))) { ret 1; }
+    val footprint: usize  = connection_footprint(?fixture.source, sized_config(40));
+    var bad:       Config = sized_config(40);
+    bad.max_streams = 0;
+    var far: Config = sized_config(40);
+    far.connection_lane = 3;
+    if (footprint == 0 || connection_footprint(nil, sized_config(40)) != 0
+        || connection_footprint(?fixture.source, bad) != 0
+        || connection_footprint(?fixture.source, far) != 0) { ret 2; }
+    # everything the lane can hold at once fits a budget of exactly that
+    fixture.account.budgets[1] = footprint;
+    if (!acquire_write(?fixture.engine) || !acquire_payload(?fixture.engine)
+        || !acquire_encoder(?fixture.engine)) { ret 3; }
+    var old: usize = 0;
+    for (fixture.engine.stream_capacity < 40) {
+        old = index_bytes(fixture.engine.index_capacity);
+        if (!grow_streams(?fixture.engine)) { ret 4; }
+    }
+    # less the old index, which the last step returned
+    if (old == 0 || fixture.account.used[1] != footprint - old) { ret 5; }
     ret 0;
 }
 
