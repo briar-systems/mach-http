@@ -16,6 +16,7 @@
 
 ### Fixed
 
+- A peer that asks for no more of one HTTP/3 stream no longer loses the connection (#252). A write or a finish the transport answers `TRANSPORT_CANCELLED` ends that stream with `EVENT_STREAM_RESET` on a server. A client drops the rest of its request and reads the response. On a critical stream it is H3_CLOSED_CRITICAL_STREAM, where it was H3_INTERNAL_ERROR.
 - `body.drain` and `body.reject` take over a read that is still open, as `cancel_reader` does (#250). A service that answers while it waits for more of the body leaves one.
 - An HTTP/1 client whose write fails goes on reading, and fails only when no response comes (#247). A server that refuses an upload, answers and closes used to have its answer lost.
 - Any number of HTTP/2 streams can be refused, cancelled or time out at once (#244). Their resets shared the control queue, so more than it held failed the connection with ENHANCE_YOUR_CALM. Each now waits in its stream's record.
