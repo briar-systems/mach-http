@@ -6,6 +6,7 @@
 
 - `h2.moved_stream` and `h3.moved_stream` name the streams an engine moved without an event, once each: a response whose last frame left, and over HTTP/3 also output that reached the transport (#242). A host can act on them instead of polling every stream, and an HTTP/3 host must ask after `process` to send a response as fast as the transport takes it: nothing else says that a stream can take more until a write is blocked. `has_moved` in both says whether one waits to be named.
 - `h2.connection_footprint` measures the most a connection borrows on `connection_lane`, like its HTTP/3 counterpart (#242).
+- `h3.stop_receiving` ends the receive side of a request stream alone (#246). A server that answered before it had the whole request says H3_NO_ERROR with it, as RFC 9114 section 4.1 has it.
 
 ### Changed
 
