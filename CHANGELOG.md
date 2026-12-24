@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.29.2] - 2026-12-24
+
 ### Added
 
 - `h2.connection.Config.batch_bytes` is what the HTTP/2 write buffer grows to for a stream that sends full frames (#258). It is 0 by default, which keeps the buffer at `write_bytes`. An account with no room for it goes on in the smaller buffer.
