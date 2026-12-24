@@ -23,9 +23,9 @@ Everything else is borrowed from the account. `Config` sizes it:
 | --- | --- | --- | --- |
 | stream records and the index | `initial_streams` records at first, then doubling | from `init` until `destroy`, growing up to `max_streams` | `connection_lane` |
 | stream decoder set | encoded block, fields, strings, and pending entries from `Config.hpack` | from stream allocation until `release_stream` | `stream_lane` |
-| write buffer | `write_bytes` | while a frame is staged or in flight | `connection_lane` |
+| write buffer | `write_bytes`, or `batch_bytes` once it has grown | while output is staged or in flight | `connection_lane` |
 | frame payload | `frame_payload_bytes` | while a frame's payload is copied, and until a DATA event it backs is consumed | `connection_lane` |
-| encoder output and pending entries | from `Config.hpack` | from `send_headers` or `send_push_promise` until the block's last frame is written | `connection_lane` |
+| encoder output and pending entries | from `Config.hpack` | from `send_headers` or `send_push_promise` until the block's last frame is staged | `connection_lane` |
 
 `init` takes the first record chunk and its index. A refusal there fails `init`. At
 `config_default` an idle engine holds 2,880 bytes on x86_64: four 656-byte records
@@ -53,6 +53,8 @@ A refusal never fails the connection:
 - A refused write buffer makes `submit_write` return false and `offer_data` return
   `OFFER_BLOCKED` with `ERROR_MEMORY`. A refused encoder buffer makes `send_headers`
   or `send_push_promise` return the same, and the dynamic table is left untouched.
+- A refused batch is not a refusal of the write. The engine goes on in the buffer of
+  `write_bytes`, blocks nothing and registers nothing.
 - A refused payload buffer makes `process` return `EVENT_MEMORY_BLOCKED`. The frame
   header is already consumed, so the next `process` retries the buffer first.
 
@@ -120,6 +122,7 @@ can change membership ends in one refresh of every predicate.
 | ready queue (FIFO) | `retry_pending` is set by GOAWAY | `process` |
 | window list (FIFO) | the stream is open and owes a WINDOW_UPDATE | output preparation and write completion |
 | writable set | writable, headers sent, positive send window, sendable state | `writable_stream` |
+| ending list | its last frame is staged or in flight | write completion |
 | exchange list | open with a bound exchange | `tick` |
 | request list (by deadline) | the peer still owes its half: open, half closed locally, or reserved by a push, and for a local stream its headers are sent | `tick`, `next_deadline` |
 | stall list (by deadline) | writable with headers sent, in a sendable state, and a send window at or below zero | `tick`, `next_deadline` |
@@ -153,6 +156,7 @@ loop:
     if event.kind == EVENT_NEED_READ:  submit_read, then wait for a completion
     if event.kind == EVENT_BLOCKED:    submit_write, then wait for its completion
     otherwise:                         handle the event (release or consume it), continue
+    whenever a stream is writable:     offer_data until it is blocked
     whenever output may exist:         submit_write until it returns false
     when next_deadline(engine) passes: tick(engine, now) until it returns EVENT_NONE
 ```
@@ -176,7 +180,7 @@ and the engine cannot drift apart.
 | --- | --- | --- |
 | output | `submit_write` | a frame is staged, or one can be framed: the client preface, a queued control frame, a header block, a stream's reset, or a connection or stream WINDOW_UPDATE owed, and no write or close is in flight |
 | an event | `process` | a GOAWAY retry is queued, unparsed input remains and its answers have room, or the peer's end of stream has not been reported yet, and the engine has neither failed nor submitted its close |
-| data | `writable_stream`, `offer_data` | a writable stream has window, the connection window is open and no output is waiting |
+| data | `writable_stream`, `offer_data` | a writable stream has window, the connection window is open, no other output waits to be framed and the write buffer has room |
 | the close | `progress_close` | the engine failed, or sent its final GOAWAY with no active stream, and every output has settled |
 
 These do not count:
@@ -404,6 +408,24 @@ member waits more than one period.
 
 `offer_data` accepts only the selected stream, copies no more than all negotiated
 and configured frame and window limits, and reports partial consumption.
+
+### One write, many frames
+
+Frames gather in the write buffer until `submit_write` hands it to the transport, in
+the order they were staged and from any number of streams. A host that offers data
+until it is blocked, and then submits, sends whole responses in one write.
+`submit_write`, `send_headers` and `writable_stream` first stage whatever waits ahead
+of data: resets, control frames and the header block being sent.
+
+The buffer starts at `write_bytes`. It grows to `batch_bytes` when a stream offers a
+full frame, or when the frames outgrow it, so an exchange of small messages never
+asks for the larger one. A DATA frame that would not fit is cut to fill the buffer
+unless the room left is less than 256 bytes. Over TLS, a `batch_bytes` that is a
+multiple of the record size fills every record.
+
+Window, state and HPACK effects take hold as each frame is staged. A stream's own half
+closes only when the write that carries its last frame completes, so `moved_stream`
+never names a response that has not left.
 
 RFC 9113 deprecates the PRIORITY dependency signal and lets an endpoint ignore it.
 The engine therefore keeps no dependency tree. PRIORITY frames and HEADERS priority

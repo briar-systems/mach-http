@@ -134,12 +134,9 @@ pub val OFFER_DONE:    OfferStatus = 3;
 pub val OFFER_BLOCKED: OfferStatus = 4;
 pub val OFFER_ERROR:   OfferStatus = 5;
 
-val OUTPUT_NONE:    u8 = 0;
-val OUTPUT_PREFACE: u8 = 1;
-val OUTPUT_CONTROL: u8 = 2;
-val OUTPUT_HEADERS: u8 = 3;
-val OUTPUT_DATA:    u8 = 4;
-val OUTPUT_RESET:   u8 = 5;
+# the least of a DATA frame's payload worth cutting it for, to fill the room left
+# in a batch
+val LEAST_CUT: usize = 256;
 
 val HEADER_REQUEST:       u8 = section.REQUEST;
 val HEADER_RESPONSE:      u8 = section.RESPONSE;
@@ -169,7 +166,8 @@ val LIST_REQUEST:  usize = 3;
 val LIST_STALL:    usize = 4;
 val LIST_MOVED:    usize = 5;
 val LIST_RESET:    usize = 6;
-val LIST_COUNT:    usize = 7;
+val LIST_ENDING:   usize = 7;
+val LIST_COUNT:    usize = 8;
 
 pub rec Settings {
     header_table_size:       u32;
@@ -184,7 +182,11 @@ pub rec Settings {
 # every stream record and buffer but the refused-stream set is borrowed from the
 # connection's std.memory.buffers account
 # ---
-# write_bytes:         the write buffer, held while a frame is staged or in flight
+# write_bytes:         the write buffer, held while a frame is staged or in flight.
+#                      it takes as many frames as fit
+# batch_bytes:         what the write buffer grows to where the account has it, when
+#                      a stream sends full frames or they fill the first. it never
+#                      grows where this is no more than write_bytes
 # frame_payload_bytes: the inbound payload copy, at least every advertised max_frame_size
 # initial_streams:     stream records in the first chunk, taken at init
 # stream_lane:         the budget lane of per-stream decoder sets
@@ -202,6 +204,7 @@ pub rec Config {
     connection_window_size:  u32;
     window_update_threshold: u32;
     write_bytes:             usize;
+    batch_bytes:             usize;
     frame_payload_bytes:     usize;
     initial_streams:         usize;
     stream_lane:             u8;
@@ -278,9 +281,11 @@ pub rec Stream {
     pending_reset:            u32;
     reset_code:               u32;
     # the code of a RST_STREAM still to be framed, or H2_NO_ERROR
-    owed_reset:     u32;
-    live:           bool;
-    moved:          bool;
+    owed_reset: u32;
+    live:       bool;
+    moved:      bool;
+    # its last frame is staged or in flight, and its side closes with the write
+    ending:         bool;
     slot:           usize;
     index_position: usize;
     next_free:      usize;
@@ -409,10 +414,6 @@ pub rec Engine {
     write_offset:          usize;
     write_pending:         bool;
     write_token:           transport.Token;
-    write_kind:            u8;
-    write_stream:          u32;
-    write_end_stream:      bool;
-    write_header_bytes:    usize;
     held:                  bool;
     held_kind:             EventKind;
     held_stream:           u32;
@@ -469,6 +470,7 @@ pub fun config_default() Config {
         connection_window_size:  1048576,
         window_update_threshold: 32768,
         write_bytes:             frame.DEFAULT_MAX_FRAME_SIZE::usize + 9,
+        batch_bytes:             0,
         frame_payload_bytes:     frame.DEFAULT_MAX_FRAME_SIZE::usize,
         initial_streams:         4,
         stream_lane:             0,
@@ -486,6 +488,12 @@ fun settings_valid(settings: Settings) bool {
         && settings.initial_window_size <= 0x7fffffff
         && settings.max_frame_size >= frame.DEFAULT_MAX_FRAME_SIZE
         && settings.max_frame_size <= frame.MAX_FRAME_SIZE;
+}
+
+# the most output one write carries
+fun largest_write(configured: Config) usize {
+    if (configured.batch_bytes > configured.write_bytes) { ret configured.batch_bytes; }
+    ret configured.write_bytes;
 }
 
 # the first chunk never holds more records than max_streams admits
@@ -588,6 +596,7 @@ fun reset_stream(stream: *Stream) {
     stream.owed_reset               = H2_NO_ERROR;
     stream.live                     = false;
     stream.moved                    = false;
+    stream.ending                   = false;
 }
 
 fun next_generation(engine: *Engine) u64 {
@@ -654,15 +663,54 @@ fun release_chunk(engine: *Engine, chunk: buffers.Chunk, lane: u8) {
     }
 }
 
-fun acquire_write(engine: *Engine) bool {
-    if (engine.write_held) { ret true; }
-    if (!acquire_transient(engine, engine.configured.write_bytes, ?engine.write_chunk)) {
-        ret false;
-    }
+fun hold_write(engine: *Engine, chunk: buffers.Chunk, bytes: usize) {
+    engine.write_chunk    = chunk;
     engine.write_held     = true;
-    engine.write_buffer   = engine.write_chunk.data;
-    engine.write_capacity = engine.configured.write_bytes;
+    engine.write_buffer   = chunk.data;
+    engine.write_capacity = bytes;
+}
+
+# move the staged output to a batch's buffer. a refusal costs only the batching,
+# so it registers no wake-up and blocks nothing
+fun grow_write(engine: *Engine) bool {
+    val got: buffers.Acquired = buffers.source_acquire(engine.source, engine.account,
+        buffer_request(engine.configured.batch_bytes, 0, engine.configured.connection_lane), false);
+    if (!granted(got)) { ret false; }
+    if (engine.write_held) {
+        memory.raw_copy(got.chunk.data, engine.write_buffer, engine.write_length);
+        release_chunk(engine, engine.write_chunk, engine.configured.connection_lane);
+    }
+    hold_write(engine, got.chunk, engine.configured.batch_bytes);
     ret true;
+}
+
+# hold a write buffer for a frame of `bytes`, in a batch's when the first cannot
+# take it or `more` like it will follow. true leaves the room for `write_room` to
+# tell, since a frame can be cut to it
+fun acquire_write(engine: *Engine, bytes: usize, more: bool) bool {
+    val fits: bool = engine.write_length <= engine.configured.write_bytes
+        && bytes <= engine.configured.write_bytes - engine.write_length;
+    val grows: bool = engine.configured.batch_bytes > engine.configured.write_bytes
+        && !(engine.write_held && engine.write_capacity == engine.configured.batch_bytes);
+    if (grows && (more || !fits) && grow_write(engine)) { ret true; }
+    if (engine.write_held)                              { ret true; }
+    var chunk: buffers.Chunk;
+    if (!acquire_transient(engine, engine.configured.write_bytes, ?chunk)) { ret false; }
+    hold_write(engine, chunk, engine.configured.write_bytes);
+    ret true;
+}
+
+# the bytes a held write buffer has left
+fun write_room(engine: *Engine) usize {
+    ret engine.write_capacity - engine.write_length;
+}
+
+# whether a frame of `bytes` can be staged now, whole
+fun stage_open(engine: *Engine, bytes: usize) bool {
+    if (engine.write_pending || !acquire_write(engine, bytes, false)) { ret false; }
+    if (bytes <= write_room(engine))                                  { ret true; }
+    release_write(engine);
+    ret false;
 }
 
 fun release_write(engine: *Engine) {
@@ -754,7 +802,7 @@ pub fun stream_footprint(source: *buffers.Source, configured: Config) usize {
 }
 
 # the most bytes `source` charges a connection on `connection_lane` at once:
-# every stream record with its index, a write buffer, a payload buffer and one
+# every stream record with its index, a batch of output, a payload buffer and one
 # header block being encoded. a lane with this budget only ever waits for the
 # pool. 0 for a config or source the buffers cannot come from
 pub fun connection_footprint(source: *buffers.Source, configured: Config) usize {
@@ -775,7 +823,7 @@ pub fun connection_footprint(source: *buffers.Source, configured: Config) usize 
     if (!measured(source, buffer_request(index_bytes(index_size(shape.capacity)), 0, lane), ?total)
         || (old != 0
         && !measured(source, buffer_request(index_bytes(index_size(old)), 0, lane), ?total))
-        || !measured(source, buffer_request(configured.write_bytes, 0, lane), ?total)
+        || !measured(source, buffer_request(largest_write(configured), 0, lane), ?total)
         || !measured(source, buffer_request(configured.frame_payload_bytes, 0, lane), ?total)
         || !measured(source, buffer_request(configured.hpack.max_encoded_block_bytes, 0, lane),
         ?total)
@@ -1109,6 +1157,8 @@ fun refresh_stream(engine: *Engine, stream: *Stream) {
     list_set(engine, LIST_EXCHANGE, stream, exchange_tracked(stream));
     list_set(engine, LIST_MOVED, stream, stream.live && stream.moved);
     list_set(engine, LIST_RESET, stream, stream.owed_reset != H2_NO_ERROR);
+    list_set(engine, LIST_ENDING, stream, stream.live && stream.ending
+        && stream.state != STREAM_CLOSED);
     timed_set(engine, LIST_REQUEST, stream, peer_owes(stream),
         engine.configured.request_timeout_ns);
     timed_set(engine, LIST_STALL, stream, send_stalled(stream),
@@ -1245,7 +1295,7 @@ fun close_remote_side(engine: *Engine, stream: *Stream) {
 }
 
 fun stream_writable(stream: *Stream) bool {
-    ret stream != nil && (stream.state == STREAM_OPEN
+    ret stream != nil && !stream.ending && (stream.state == STREAM_OPEN
         || stream.state == STREAM_HALF_CLOSED_REMOTE);
 }
 
@@ -1522,10 +1572,6 @@ pub fun init(engine: *Engine, role: Role, connection_transport: *transport.Trans
     engine.write_length              = 0;
     engine.write_offset              = 0;
     engine.write_pending             = false;
-    engine.write_kind                = OUTPUT_NONE;
-    engine.write_stream              = 0;
-    engine.write_end_stream          = false;
-    engine.write_header_bytes        = 0;
     engine.held                      = false;
     engine.held_kind                 = EVENT_NONE;
     engine.held_stream               = 0;
@@ -1873,30 +1919,28 @@ fun stream_error(engine: *Engine, stream: *Stream, code: u32) Event {
     ret result;
 }
 
-# the frame is written straight into the write buffer, a PUSH_PROMISE's promised
-# stream id as `prefix` ahead of the block fragment
+# the frame is written straight into the held write buffer after those staged
+# before it, a PUSH_PROMISE's promised stream id as `prefix` ahead of the block
+# fragment. the caller has made room for it
 fun build_frame(engine: *Engine, header: frame.Header, prefix: *u8, prefix_length: usize,
-    payload: *u8, length: usize, kind: u8, stream_id: u32,
-    end_stream: bool) bool {
-    if (engine.write_length != 0 || engine.write_pending
+    payload: *u8, length: usize) bool {
+    if (engine.write_pending || !engine.write_held
         || length > (-1)::usize - 9 - prefix_length
-        || header.length::usize != prefix_length + length) {
-        ret false;
-    }
-    if (!acquire_write(engine)) { ret false; }
-    if (prefix_length + length + 9 > engine.write_capacity) {
+        || header.length::usize != prefix_length + length
+        || prefix_length + length + 9 > write_room(engine)) {
         release_write(engine);
         ret false;
     }
-    val started: frame.Write = frame.begin(?engine.writer, header,
-        engine.write_buffer, engine.write_capacity);
+    val output:  *u8         = ?engine.write_buffer[engine.write_length];
+    val room:    usize       = write_room(engine);
+    val started: frame.Write = frame.begin(?engine.writer, header, output, room);
     if (started.status != frame.WRITE_OUTPUT || started.written != 9) {
         release_write(engine);
         ret false;
     }
     if (prefix_length != 0) {
-        val prefixed: frame.Write = frame.write(?engine.writer, ?engine.write_buffer[9],
-            engine.write_capacity - 9, prefix, prefix_length);
+        val prefixed: frame.Write = frame.write(?engine.writer, ?output[9],
+            room - 9, prefix, prefix_length);
         if (prefixed.consumed != prefix_length || prefixed.written != prefix_length
             || (prefixed.status != frame.WRITE_OUTPUT
             && !(prefixed.status == frame.WRITE_DONE && length == 0))) {
@@ -1905,35 +1949,71 @@ fun build_frame(engine: *Engine, header: frame.Header, prefix: *u8, prefix_lengt
         }
     }
     if (length != 0 || prefix_length == 0) {
-        val finished: frame.Write = frame.write(?engine.writer,
-            ?engine.write_buffer[9 + prefix_length],
-            engine.write_capacity - 9 - prefix_length, payload, length);
+        val finished: frame.Write = frame.write(?engine.writer, ?output[9 + prefix_length],
+            room - 9 - prefix_length, payload, length);
         if (finished.status != frame.WRITE_DONE || finished.consumed != length
             || finished.written != length) {
             release_write(engine);
             ret false;
         }
     }
-    engine.write_length     = 9 + prefix_length + length;
-    engine.write_offset     = 0;
-    engine.write_kind       = kind;
-    engine.write_stream     = stream_id;
-    engine.write_end_stream = end_stream;
+    engine.write_length = engine.write_length + 9 + prefix_length + length;
     ret true;
+}
+
+# the stream's last frame is staged. nothing more of it is framed, and its side
+# closes once the write that carries the frame completes
+fun end_local_side(engine: *Engine, stream: *Stream) {
+    stream.ending = true;
+    refresh_stream(engine, stream);
+}
+
+# the block's last frame is staged, so what the stream may send next is decided
+fun headers_framed(engine: *Engine) {
+    val stream: *Stream = stream_for(engine, engine.header_output_stream);
+    if (stream != nil) {
+        if (engine.header_output_push) {
+            stream.push_promise_sent = true;
+        }
+        or (!engine.header_output_interim) {
+            if (!stream.initial_headers_sent) { stream.initial_headers_sent = true; }
+            or                                { stream.trailers_sent = true; }
+            if (stream.state == STREAM_RESERVED_LOCAL) {
+                stream.state        = STREAM_HALF_CLOSED_REMOTE;
+                engine.active_local = engine.active_local + 1;
+            }
+            if (engine.header_output_end_stream) { end_local_side(engine, stream); }
+        }
+        refresh_stream(engine, stream);
+    }
+    engine.header_output_active      = false;
+    engine.header_output_length      = 0;
+    engine.header_output_offset      = 0;
+    engine.header_output_stream      = 0;
+    engine.header_output_wire_stream = 0;
+    engine.header_output_push        = false;
+    engine.header_output_interim     = false;
+    release_encoder(engine);
 }
 
 fun prepare_header_output(engine: *Engine) bool {
     if (!engine.header_output_active) { ret false; }
+    var prefix: usize = 0;
+    if (engine.header_output_first && engine.header_output_push) { prefix = 4; }
     var available: usize = engine.header_output_length - engine.header_output_offset;
     var maximum:   usize = engine.peer.max_frame_size::usize;
     if (maximum > engine.configured.max_frame_payload) {
         maximum = engine.configured.max_frame_payload;
     }
-    if (maximum > engine.configured.write_bytes - 9) { maximum = engine.configured.write_bytes - 9; }
-    var prefix: usize = 0;
-    if (engine.header_output_first && engine.header_output_push) { prefix = 4; }
-    if (maximum < prefix)                                        { ret false; }
-    if (available > maximum - prefix)                            { available = maximum - prefix; }
+    if (maximum < prefix)             { ret false; }
+    if (available > maximum - prefix) { available = maximum - prefix; }
+
+    # a block is cut only where a whole buffer cannot take it
+    if (engine.write_pending || !acquire_write(engine, 9 + prefix + available, false)) { ret false; }
+    if (9 + prefix + available > write_room(engine)) {
+        if (engine.write_length != 0) { ret false; }
+        available = write_room(engine) - 9 - prefix;
+    }
     var typ:   u8 = frame.FRAME_CONTINUATION;
     var flags: u8 = 0;
     if (engine.header_output_first) {
@@ -1949,18 +2029,22 @@ fun prepare_header_output(engine: *Engine) bool {
     put_u32(?promised[0], engine.header_output_stream);
     if (!build_frame(engine, frame.Header{length: (available + prefix)::u32, typ: typ,
         flags: flags, stream_id: engine.header_output_wire_stream},
-        ?promised[0], prefix, payload, available,
-        OUTPUT_HEADERS, engine.header_output_stream,
-        engine.header_output_end_stream)) { ret false; }
-    engine.write_header_bytes = available;
+        ?promised[0], prefix, payload, available)) { ret false; }
+    engine.header_output_offset = engine.header_output_offset + available;
+    engine.header_output_first  = false;
+    if (engine.header_output_offset == engine.header_output_length) { headers_framed(engine); }
     ret true;
+}
+
+# nothing waits to be framed ahead of a stream's data
+fun queue_empty(engine: *Engine) bool {
+    ret !engine.header_output_active && engine.control_count == 0
+        && engine.lists[LIST_RESET].head == NO_SLOT;
 }
 
 # nothing is staged, in flight, or waiting to be framed
 fun output_idle(engine: *Engine) bool {
-    ret engine.write_length == 0 && !engine.write_pending
-        && !engine.header_output_active && engine.control_count == 0
-        && engine.lists[LIST_RESET].head == NO_SLOT;
+    ret engine.write_length == 0 && !engine.write_pending && queue_empty(engine);
 }
 
 # the transport can take a write
@@ -1969,7 +2053,7 @@ fun write_open(engine: *Engine) bool {
         && engine.state != CLOSED && engine.state != CLOSING;
 }
 
-# prepare_output has a frame to build into an empty write buffer
+# prepare_output has a frame to build
 fun frame_ready(engine: *Engine) bool {
     if (engine.role == CLIENT && engine.preface_offset < CLIENT_PREFACE_LENGTH) { ret true; }
     ret engine.preface_received && (engine.control_count != 0 || engine.header_output_active
@@ -1990,25 +2074,65 @@ fun prepare_reset(engine: *Engine) bool {
     val stream:  *Stream = visit(engine, engine.lists[LIST_RESET].head);
     var payload: [4]u8;
     put_u32(?payload[0], stream.owed_reset);
-    if (!build_frame(engine, frame.Header{length: 4,
+    if (!stage_open(engine, 13) || !build_frame(engine, frame.Header{length: 4,
         typ: frame.FRAME_RESET_STREAM, flags: 0, stream_id: stream.id}, nil, 0,
-        ?payload[0], 4, OUTPUT_RESET, stream.id, false)) { ret false; }
+        ?payload[0], 4)) { ret false; }
     settle_reset(engine, stream);
     ret true;
 }
 
+# the settings that open the connection are staged, and hold from here on
+fun settings_framed(engine: *Engine) {
+    if (!hpack.table_set_allowed_max(?engine.inbound_table,
+        engine.configured.local.header_table_size::usize)) {
+        engine.error    = ERROR_COMPRESSION;
+        engine.h2_error = H2_COMPRESSION_ERROR;
+        engine.state    = FAILED;
+    }
+    val delta: i64 = engine.configured.local.initial_window_size::i64
+        - engine.local_initial_window::i64;
+    # linear once per acknowledged local settings change
+    var i: usize = 0;
+    for (i < sweep_count(engine)) {
+        val stream: *Stream = sweep_at(engine, i);
+        if (stream.live && stream.state != STREAM_CLOSED) {
+            stream.recv_window = stream.recv_window + delta;
+            refresh_stream(engine, stream);
+        }
+        i = i + 1;
+    }
+    engine.local_initial_window         = engine.configured.local.initial_window_size;
+    engine.parser.limits.max_frame_size = engine.configured.local.max_frame_size;
+    engine.local_settings_applied       = true;
+}
+
+fun prepare_control(engine: *Engine) bool {
+    val item: *Control = ?engine.controls[engine.control_head];
+    if (!stage_open(engine, 9 + item.length)
+        || !build_frame(engine, item.header, nil, 0, ?item.payload[0], item.length)) { ret false; }
+    val opening: bool = item.header.typ == frame.FRAME_SETTINGS
+        && (item.header.flags & frame.FLAG_ACK) == 0 && !engine.local_settings_applied;
+    engine.control_head  = (engine.control_head + 1) % engine.control_capacity;
+    engine.control_count = engine.control_count - 1;
+    if (opening) { settings_framed(engine); }
+    ret true;
+}
+
+fun prepare_preface(engine: *Engine) bool {
+    val length: usize = CLIENT_PREFACE_LENGTH - engine.preface_offset;
+    if (!stage_open(engine, length)) { ret false; }
+    memory.raw_copy(?engine.write_buffer[engine.write_length],
+        ?CLIENT_PREFACE[engine.preface_offset], length);
+    engine.write_length   = engine.write_length + length;
+    engine.preface_offset = CLIENT_PREFACE_LENGTH;
+    ret true;
+}
+
+# stage the next frame waiting its turn, or nothing when there is none or no room
 fun prepare_output(engine: *Engine) bool {
-    if (engine.write_pending || engine.write_length != 0 || !frame_ready(engine)) { ret false; }
+    if (engine.write_pending || !frame_ready(engine)) { ret false; }
     if (engine.role == CLIENT && engine.preface_offset < CLIENT_PREFACE_LENGTH) {
-        if (!acquire_write(engine)) { ret false; }
-        val length: usize = CLIENT_PREFACE_LENGTH - engine.preface_offset;
-        memory.raw_copy(engine.write_buffer, ?CLIENT_PREFACE[engine.preface_offset], length);
-        engine.write_length     = length;
-        engine.write_offset     = 0;
-        engine.write_kind       = OUTPUT_PREFACE;
-        engine.write_stream     = 0;
-        engine.write_end_stream = false;
-        ret true;
+        ret prepare_preface(engine);
     }
     flush_window_update(engine);
     if (engine.header_output_active && !engine.header_output_first) {
@@ -2016,14 +2140,15 @@ fun prepare_output(engine: *Engine) bool {
     }
     # ahead of the control frames, so a refusal's own code reaches the peer before
     # the answer to a frame that followed on the stream
-    if (reset_due(engine)) { ret prepare_reset(engine); }
-    if (engine.control_count != 0) {
-        val item: *Control = ?engine.controls[engine.control_head];
-        ret build_frame(engine, item.header, nil, 0, ?item.payload[0], item.length,
-            OUTPUT_CONTROL, item.header.stream_id, false);
-    }
+    if (reset_due(engine))           { ret prepare_reset(engine); }
+    if (engine.control_count != 0)   { ret prepare_control(engine); }
     if (engine.header_output_active) { ret prepare_header_output(engine); }
     ret false;
+}
+
+# stage every frame waiting its turn that the write buffer has room for
+fun fill_output(engine: *Engine) {
+    for (prepare_output(engine)) {}
 }
 
 pub fun submit_read(engine: *Engine) bool {
@@ -2051,10 +2176,11 @@ pub fun submit_write(engine: *Engine, now: time.Instant) bool {
         ret false;
     }
     engine.now = deadline.latest(engine.now, now);
-    if (engine.write_length == 0 && !prepare_output(engine)) { ret false; }
+    fill_output(engine);
+    if (engine.write_length == 0) { ret false; }
     val submitted: res[transport.Token, io_error.Error] = transport.write(
         engine.transport, engine.scope, ?engine.write_buffer[engine.write_offset],
-        engine.write_length - engine.write_offset, engine.write_stream::usize);
+        engine.write_length - engine.write_offset, engine.next_generation::usize);
     if ((sel submitted.err)) {
         # a failed engine's drain that cannot be submitted is abandoned
         if (engine.state == FAILED) { abort_output(engine); }
@@ -2068,79 +2194,13 @@ pub fun submit_write(engine: *Engine, now: time.Instant) bool {
 }
 
 fun complete_output(engine: *Engine) {
-    if (engine.write_kind == OUTPUT_PREFACE) {
-        engine.preface_offset = engine.preface_offset + engine.write_length;
+    for (engine.lists[LIST_ENDING].head != NO_SLOT) {
+        val stream: *Stream = visit(engine, engine.lists[LIST_ENDING].head);
+        stream.ending = false;
+        close_local_side(engine, stream);
     }
-    if (engine.write_kind == OUTPUT_CONTROL) {
-        val control: *Control = ?engine.controls[engine.control_head];
-        if (control.header.typ == frame.FRAME_SETTINGS
-            && (control.header.flags & frame.FLAG_ACK) == 0
-            && !engine.local_settings_applied) {
-            if (!hpack.table_set_allowed_max(?engine.inbound_table,
-                engine.configured.local.header_table_size::usize)) {
-                engine.error    = ERROR_COMPRESSION;
-                engine.h2_error = H2_COMPRESSION_ERROR;
-                engine.state    = FAILED;
-            }
-            val delta: i64 = engine.configured.local.initial_window_size::i64
-                - engine.local_initial_window::i64;
-            # linear once per acknowledged local settings change
-            var i: usize = 0;
-            for (i < sweep_count(engine)) {
-                val stream: *Stream = sweep_at(engine, i);
-                if (stream.live && stream.state != STREAM_CLOSED) {
-                    stream.recv_window = stream.recv_window + delta;
-                    refresh_stream(engine, stream);
-                }
-                i = i + 1;
-            }
-            engine.local_initial_window         = engine.configured.local.initial_window_size;
-            engine.parser.limits.max_frame_size = engine.configured.local.max_frame_size;
-            engine.local_settings_applied       = true;
-        }
-        engine.control_head  = (engine.control_head + 1) % engine.control_capacity;
-        engine.control_count = engine.control_count - 1;
-    }
-    if (engine.write_kind == OUTPUT_HEADERS) {
-        engine.header_output_offset = engine.header_output_offset + engine.write_header_bytes;
-        engine.header_output_first  = false;
-        if (engine.header_output_offset == engine.header_output_length) {
-            val stream: *Stream = stream_for(engine, engine.header_output_stream);
-            if (stream != nil) {
-                if (engine.header_output_push) {
-                    stream.push_promise_sent = true;
-                }
-                or (!engine.header_output_interim) {
-                    if (!stream.initial_headers_sent) { stream.initial_headers_sent = true; }
-                    or                                { stream.trailers_sent = true; }
-                    if (stream.state == STREAM_RESERVED_LOCAL) {
-                        stream.state        = STREAM_HALF_CLOSED_REMOTE;
-                        engine.active_local = engine.active_local + 1;
-                    }
-                    if (engine.header_output_end_stream) { close_local_side(engine, stream); }
-                }
-                refresh_stream(engine, stream);
-            }
-            engine.header_output_active      = false;
-            engine.header_output_length      = 0;
-            engine.header_output_offset      = 0;
-            engine.header_output_stream      = 0;
-            engine.header_output_wire_stream = 0;
-            engine.header_output_push        = false;
-            engine.header_output_interim     = false;
-            release_encoder(engine);
-        }
-    }
-    if (engine.write_kind == OUTPUT_DATA && engine.write_end_stream) {
-        val stream: *Stream = stream_for(engine, engine.write_stream);
-        if (stream != nil) { close_local_side(engine, stream); }
-    }
-    engine.write_length       = 0;
-    engine.write_offset       = 0;
-    engine.write_kind         = OUTPUT_NONE;
-    engine.write_stream       = 0;
-    engine.write_end_stream   = false;
-    engine.write_header_bytes = 0;
+    engine.write_length = 0;
+    engine.write_offset = 0;
     release_write(engine);
 }
 
@@ -3078,9 +3138,9 @@ pub fun send_headers(engine: *Engine, id: u32, items: *field.Field,
             || (stream.exchange != nil
             && stream.exchange.request.method.kind == method.HEAD));
     }
-    var produced: usize = 0;
-    if (engine.write_length == 0 && !engine.write_pending && engine.control_count == 0
-        && prepare_header_output(engine)) { produced = engine.write_length; }
+    val staged: usize = engine.write_length;
+    fill_output(engine);
+    val produced:     usize       = engine.write_length - staged;
     var status_value: OfferStatus = OFFER_DONE;
     if (produced != 0) { status_value = OFFER_OUTPUT; }
     ret Offer{status: status_value, consumed: count, produced: produced,
@@ -3140,9 +3200,9 @@ pub fun send_push_promise(engine: *Engine, parent_id: u32, promised_id: u32,
     engine.header_output_wire_stream = parent_id;
     engine.header_output_end_stream  = false;
     engine.header_output_push        = true;
-    var produced: usize = 0;
-    if (engine.write_length == 0 && !engine.write_pending && engine.control_count == 0
-        && prepare_header_output(engine)) { produced = engine.write_length; }
+    val staged: usize = engine.write_length;
+    fill_output(engine);
+    val produced:     usize       = engine.write_length - staged;
     var status_value: OfferStatus = OFFER_DONE;
     if (produced != 0) { status_value = OFFER_OUTPUT; }
     ret Offer{status: status_value, consumed: count, produced: produced,
@@ -3159,9 +3219,13 @@ pub fun set_writable(engine: *Engine, id: u32, ready: bool, now: time.Instant) b
     ret true;
 }
 
-# the scheduler can hand a stream the connection window and an idle writer
+# the scheduler can hand a stream the connection window and room in the write
+# buffer, behind everything that goes ahead of its data
 fun scheduler_open(engine: *Engine) bool {
-    ret engine.send_window > 0 && output_idle(engine);
+    if (engine.send_window <= 0 || engine.write_pending || !queue_empty(engine)) { ret false; }
+    val most: usize = largest_write(engine.configured);
+    ret engine.write_length == 0 || (engine.write_length <= most
+        && most - engine.write_length >= 9 + LEAST_CUT);
 }
 
 # smooth weighted round robin over the writable set only: every call adds each
@@ -3169,7 +3233,9 @@ fun scheduler_open(engine: *Engine) bool {
 # and charges the winner the set's total weight
 
 pub fun writable_stream(engine: *Engine) u32 {
-    if (engine == nil || !engine.initialized || !scheduler_open(engine)) { ret 0; }
+    if (engine == nil || !engine.initialized) { ret 0; }
+    fill_output(engine);
+    if (!scheduler_open(engine)) { ret 0; }
     if (engine.scheduled_stream != 0) {
         val scheduled: *Stream = stream_for(engine, engine.scheduled_stream);
         if (scheduled != nil && schedulable(scheduled)) { ret scheduled.id; }
@@ -3216,7 +3282,7 @@ pub fun offer_data(engine: *Engine, id: u32, input: *u8,
     length: usize, end_stream: bool, now: time.Instant) Offer {
     if (engine == nil || !engine.initialized || (input == nil && length != 0)
         || !deadline.valid_now(now)
-        || (length == 0 && !end_stream) || !output_idle(engine)) {
+        || (length == 0 && !end_stream)) {
         ret Offer{status: OFFER_BLOCKED, consumed: 0, produced: 0,
             stream_id: id, error: ERROR_STATE};
     }
@@ -3229,17 +3295,13 @@ pub fun offer_data(engine: *Engine, id: u32, input: *u8,
         ret Offer{status: OFFER_BLOCKED, consumed: 0, produced: 0,
             stream_id: id, error: ERROR_STATE};
     }
+    var most: usize = engine.peer.max_frame_size::usize;
+    if (most > engine.configured.max_frame_payload) { most = engine.configured.max_frame_payload; }
     var take: usize = length;
-    if (take > engine.peer.max_frame_size::usize)   { take = engine.peer.max_frame_size::usize; }
-    if (take > engine.configured.max_frame_payload) { take = engine.configured.max_frame_payload; }
-    if (take > engine.configured.write_bytes - 9)   { take = engine.configured.write_bytes - 9; }
-    if (take::i64 > engine.send_window)             { take = engine.send_window::usize; }
-    if (take::i64 > stream.send_window)             { take = stream.send_window::usize; }
-    if (take == 0 && length != 0) {
-        ret Offer{status: OFFER_BLOCKED, consumed: 0, produced: 0,
-            stream_id: id, error: ERROR_FLOW_CONTROL};
-    }
-    val final: bool = end_stream && take == length;
+    if (take > most)                    { take = most; }
+    if (take::i64 > engine.send_window) { take = engine.send_window::usize; }
+    if (take::i64 > stream.send_window) { take = stream.send_window::usize; }
+    var final: bool = end_stream && take == length;
     if ((stream.outbound_body_forbidden && take != 0)
         || stream.outbound_body_bytes > (-1)::u64 - take::u64
         || (stream.outbound_has_length
@@ -3250,14 +3312,25 @@ pub fun offer_data(engine: *Engine, id: u32, input: *u8,
         ret Offer{status: OFFER_ERROR, consumed: 0, produced: 0,
             stream_id: id, error: ERROR_PROTOCOL};
     }
+
+    # a full frame says the stream has more than one to send. a frame is cut to
+    # fill the buffer, but not to a sliver
+    if (!acquire_write(engine, 9 + take, take == most)) {
+        ret Offer{status: OFFER_BLOCKED, consumed: 0, produced: 0,
+            stream_id: id, error: ERROR_MEMORY};
+    }
+    if (9 + take > write_room(engine)) {
+        if (engine.write_length != 0 && write_room(engine) < 9 + LEAST_CUT) {
+            ret Offer{status: OFFER_BLOCKED, consumed: 0, produced: 0,
+                stream_id: id, error: ERROR_STATE};
+        }
+        take  = write_room(engine) - 9;
+        final = false;
+    }
     var flags: u8 = 0;
     if (final) { flags = frame.FLAG_END_STREAM; }
     if (!build_frame(engine, frame.Header{length: take::u32, typ: frame.FRAME_DATA,
-        flags: flags, stream_id: id}, nil, 0, input, take, OUTPUT_DATA, id, final)) {
-        if (engine.memory_blocked) {
-            ret Offer{status: OFFER_BLOCKED, consumed: 0, produced: 0,
-                stream_id: id, error: ERROR_MEMORY};
-        }
+        flags: flags, stream_id: id}, nil, 0, input, take)) {
         ret Offer{status: OFFER_ERROR, consumed: 0, produced: 0,
             stream_id: id, error: ERROR_FRAME};
     }
@@ -3266,12 +3339,13 @@ pub fun offer_data(engine: *Engine, id: u32, input: *u8,
     stream.outbound_body_bytes = stream.outbound_body_bytes + take::u64;
     engine.scheduled_stream    = 0;
     if (take == length) { stream.writable = false; }
+    stream.ending = final;
     refresh_stream(engine, stream);
     var status_value: OfferStatus = OFFER_PARTIAL;
     if (take == length && final) { status_value = OFFER_DONE; }
     or (take == length)          { status_value = OFFER_OUTPUT; }
     ret Offer{status: status_value, consumed: take,
-        produced: engine.write_length, stream_id: id, error: ERROR_NONE};
+        produced: 9 + take, stream_id: id, error: ERROR_NONE};
 }
 
 pub fun send_priority(engine: *Engine, id: u32, dependency: u32,
@@ -3707,6 +3781,49 @@ fun drain_output(fixture: *Fixture) bool {
     ret true;
 }
 
+# one frame the engine wrote: its type and stream, and its payload's first word
+#[testing]
+rec Sent {
+    typ:    u8;
+    flags:  u8;
+    stream: u32;
+    length: usize;
+    value:  u32;
+}
+
+# every frame of the write in flight, in order. a write that ends inside a frame
+# answers false
+#[testing]
+fun read_frames(fixture: *Fixture, sent: *Sent, capacity: usize, total: *usize) bool {
+    val wire: *u8   = fixture.io.write_buffer;
+    var at:   usize = 0;
+    for (at < fixture.io.write_length) {
+        if (fixture.io.write_length - at < 9 || @total == capacity) { ret false; }
+        val length: usize = (wire[at]::usize << 16) | (wire[at + 1]::usize << 8)
+            | wire[at + 2]::usize;
+        if (length > fixture.io.write_length - at - 9) { ret false; }
+        var value: u32 = 0;
+        if (length >= 4) { value = read_u32(?wire[at + 9]); }
+        sent[@total] = Sent{typ: wire[at + 3], flags: wire[at + 4],
+            stream: read_u31(?wire[at + 5]), length: length, value: value};
+        @total = @total + 1;
+        at     = at + 9 + length;
+    }
+    ret true;
+}
+
+# as drain_output, collecting what was written
+#[testing]
+fun drain_frames(fixture: *Fixture, sent: *Sent, capacity: usize, total: *usize) bool {
+    for (submit_write(?fixture.engine, fixture.clock)) {
+        if (!read_frames(fixture, sent, capacity, total)) { ret false; }
+        var completion: transport.Completion = transport.completed(
+            fixture.io.write_token, transport.WRITE, fixture.io.write_length);
+        if (complete_io(?fixture.engine, ?completion, fixture.clock).kind == EVENT_ERROR) { ret false; }
+    }
+    ret true;
+}
+
 #[testing]
 fun server_handshake(fixture: *Fixture) Event {
     var wire: [33]u8;
@@ -4064,16 +4181,12 @@ test flow_control__consumption_replenishes_both_windows {
         || !consume_data(?fixture.engine, 1, 2)
         || process(?fixture.engine, test_now(100)).data_length != 4
         || !consume_data(?fixture.engine, 1, 4)) { ret 3; }
-    if (!submit_write(?fixture.engine, test_now(100)) || fixture.io.write_buffer[3] != frame.FRAME_WINDOW_UPDATE
-        || read_u31(?fixture.io.write_buffer[9]) != 6) { ret 4; }
-    var completion: transport.Completion = transport.completed(
-        fixture.io.write_token, transport.WRITE, fixture.io.write_length);
-    complete_io(?fixture.engine, ?completion, test_now(100));
-    if (!submit_write(?fixture.engine, test_now(100)) || fixture.io.write_buffer[3] != frame.FRAME_WINDOW_UPDATE
-        || read_u31(?fixture.io.write_buffer[9]) != 6) { ret 5; }
-    completion = transport.completed(fixture.io.write_token,
-        transport.WRITE, fixture.io.write_length);
-    complete_io(?fixture.engine, ?completion, test_now(100));
+    var sent:  [2]Sent;
+    var total: usize = 0;
+    if (!drain_frames(?fixture, ?sent[0], 2, ?total) || total != 2) { ret 4; }
+    if (sent[0].typ != frame.FRAME_WINDOW_UPDATE || sent[0].value != 6
+        || sent[1].typ != frame.FRAME_WINDOW_UPDATE || sent[1].value != 6
+        || sent[0].stream == sent[1].stream) { ret 5; }
     if (fixture.engine.recv_window != 65535
         || stream_for(?fixture.engine, 1).recv_window != 8) { ret 6; }
     ret 0;
@@ -4298,29 +4411,29 @@ test headers__byte_fragmentation_and_continuation_form_one_block {
 test continuation__outbound_block_is_atomic {
     var fixture:    Fixture;
     var configured: Config = test_config();
-    configured.max_frame_payload = 5;
+    configured.max_frame_payload = 1;
+    configured.write_bytes       = 57;
     if (!make_fixture(?fixture, CLIENT, configured)
         || client_handshake(?fixture).kind != EVENT_SETTINGS
         || !drain_output(?fixture)) { ret 1; }
     val id:      u32 = open_local(?fixture.engine, nil);
     var request: [4]field.Field;
     request_fields(?request[0]);
-    if (send_headers(?fixture.engine, id, ?request[0], 4, true, true).status
-        != OFFER_OUTPUT || fixture.engine.write_buffer[3] != frame.FRAME_HEADERS
-        || !finish_write(?fixture, true) || !fixture.engine.header_output_active
+    # the block takes more than one write, and a frame queued meanwhile waits
+    if (send_headers(?fixture.engine, id, ?request[0], 4, true, true).status != OFFER_OUTPUT
+        || !fixture.engine.header_output_active
         || !send_priority(?fixture.engine, id, 0, 16, false)) { ret 2; }
-    var continuations: usize = 0;
-    for (fixture.engine.header_output_active) {
-        if (!submit_write(?fixture.engine, test_now(100))
-            || fixture.io.write_buffer[3] != frame.FRAME_CONTINUATION) { ret 3; }
-        var completion: transport.Completion = transport.completed(
-            fixture.io.write_token, transport.WRITE, fixture.io.write_length);
-        if (complete_io(?fixture.engine, ?completion, test_now(100)).kind == EVENT_ERROR) { ret 4; }
-        continuations = continuations + 1;
-        if (continuations > 16) { ret 5; }
+    var sent:  [32]Sent;
+    var total: usize = 0;
+    if (!drain_frames(?fixture, ?sent[0], 32, ?total) || total < 5)                        { ret 3; }
+    if (sent[0].typ != frame.FRAME_HEADERS || sent[total - 1].typ != frame.FRAME_PRIORITY) { ret 4; }
+    var i: usize = 1;
+    for (i < total - 1) {
+        val last: bool = i == total - 2;
+        if (sent[i].typ != frame.FRAME_CONTINUATION
+            || ((sent[i].flags & frame.FLAG_END_HEADERS) != 0) != last) { ret 5; }
+        i = i + 1;
     }
-    if (continuations == 0 || !submit_write(?fixture.engine, test_now(100))
-        || fixture.io.write_buffer[3] != frame.FRAME_PRIORITY) { ret 6; }
     ret 0;
 }
 
@@ -4553,21 +4666,12 @@ test slot_visits__window_updates_visit_only_owing_streams {
     }
     if (fixture.engine.lists[LIST_WINDOW].count != 2) { ret 4; }
     val before:  u64   = fixture.engine.slot_visits;
-    var updates: [3]u32;
+    var updates: [3]Sent;
     var count:   usize = 0;
-    for (submit_write(?fixture.engine, test_now(100))) {
-        if (fixture.io.write_buffer[3] == frame.FRAME_WINDOW_UPDATE) {
-            if (count == 3) { ret 5; }
-            updates[count] = read_u31(?fixture.io.write_buffer[5]);
-            count          = count + 1;
-        }
-        var completion: transport.Completion = transport.completed(
-            fixture.io.write_token, transport.WRITE, fixture.io.write_length);
-        if (complete_io(?fixture.engine, ?completion, test_now(100)).kind == EVENT_ERROR) { ret 6; }
-    }
-    if (fixture.engine.slot_visits - before != 2) { ret 7; }
-    if (count != 3 || updates[0] != 0 || updates[1] != owing[0]
-        || updates[2] != owing[1]) { ret 8; }
+    if (!drain_frames(?fixture, ?updates[0], 3, ?count)) { ret 5; }
+    if (fixture.engine.slot_visits - before != 2)        { ret 7; }
+    if (count != 3 || updates[0].stream != 0 || updates[1].stream != owing[0]
+        || updates[2].stream != owing[1]) { ret 8; }
     if (fixture.engine.lists[LIST_WINDOW].count != 0
         || stream_for(?fixture.engine, owing[0]).recv_window != 16
         || stream_for(?fixture.engine, owing[1]).recv_window != 16) { ret 9; }
@@ -4822,7 +4926,7 @@ test memory__idle_engine_and_stream_hold_exact_sets {
     if (id == 0 || fixture.account.used[0] != stream_set_bytes()
         || fixture.account.used[1] != idle_bytes()) { ret 3; }
     if (send_headers(?fixture.engine, id, ?request[0], 4, true, true).status != OFFER_OUTPUT
-        || !fixture.engine.header_output_held || !fixture.engine.write_held) { ret 4; }
+        || fixture.engine.header_output_held || !fixture.engine.write_held) { ret 4; }
     if (!finish_write(?fixture, false) || fixture.engine.header_output_held
         || fixture.engine.write_held || fixture.account.used[1] != idle_bytes()) { ret 5; }
     var status_ok: [1]u8;
@@ -5048,6 +5152,88 @@ test stream_records__grow_in_place_and_index_follows {
     ret 0;
 }
 
+#[testing]
+fun answer(fixture: *Fixture, id: u32, body_bytes: *u8, length: usize) bool {
+    var response: [1]field.Field;
+    response[0] = field.Field{name: view.view(":status", 7),
+        value: view.view("200", 3), sensitive: false};
+    ret send_headers(?fixture.engine, id, ?response[0], 1, false, true).status == OFFER_OUTPUT
+        && set_writable(?fixture.engine, id, true, fixture.clock)
+        && writable_stream(?fixture.engine) == id
+        && offer_data(?fixture.engine, id, body_bytes, length, true, fixture.clock).status
+        == OFFER_DONE;
+}
+
+test write_buffer__whole_responses_share_one_write {
+    var fixture: Fixture;
+    var served:  [2]ExchangeMemory;
+    var content: [100]u8;
+    if (!served_handshake(?fixture) || !open_request(?fixture, 1, true, ?served[0])
+        || !open_request(?fixture, 3, true, ?served[1])) { ret 1; }
+    val before: usize = fixture.io.write_calls;
+    if (!answer(?fixture, 1, ?content[0], 100) || !answer(?fixture, 3, ?content[0], 50)) { ret 2; }
+    # a finished stream sends nothing more, and closes when its bytes have left
+    if (set_writable(?fixture.engine, 1, true, fixture.clock)
+        || !submit_write(?fixture.engine, fixture.clock)
+        || moved_stream(?fixture.engine) != NO_STREAM
+        || stream_for(?fixture.engine, 1).state == STREAM_CLOSED) { ret 3; }
+    var sent:  [4]Sent;
+    var total: usize = 0;
+    if (!read_frames(?fixture, ?sent[0], 4, ?total) || total != 4
+        || fixture.io.write_calls != before + 1) { ret 4; }
+    if (sent[0].typ != frame.FRAME_HEADERS || sent[0].stream != 1
+        || sent[1].typ != frame.FRAME_DATA || sent[1].stream != 1 || sent[1].length != 100
+        || (sent[1].flags & frame.FLAG_END_STREAM) == 0
+        || sent[2].typ != frame.FRAME_HEADERS || sent[2].stream != 3
+        || sent[3].typ != frame.FRAME_DATA || sent[3].stream != 3 || sent[3].length != 50) { ret 5; }
+    # part of the write is not the end of either
+    var completion: transport.Completion = transport.completed(
+        fixture.io.write_token, transport.WRITE, fixture.io.write_length - 1);
+    if (complete_io(?fixture.engine, ?completion, fixture.clock).kind == EVENT_ERROR
+        || has_moved(?fixture.engine) || !drain_output(?fixture)) { ret 6; }
+    if (moved_stream(?fixture.engine) != 1 || moved_stream(?fixture.engine) != 3
+        || moved_stream(?fixture.engine) != NO_STREAM
+        || stream_for(?fixture.engine, 3).state != STREAM_CLOSED) { ret 7; }
+    ret 0;
+}
+
+test write_buffer__grows_to_a_batch_for_full_frames {
+    var configured: Config = test_config();
+    configured.max_frame_payload = 2048;
+    configured.write_bytes       = 2057;
+    configured.batch_bytes       = 4096;
+    var fixture: Fixture;
+    var served:  ExchangeMemory;
+    var content: [2048]u8;
+    if (!make_fixture(?fixture, SERVER, configured)
+        || server_handshake(?fixture).kind != EVENT_SETTINGS || !drain_output(?fixture)
+        || !open_request(?fixture, 1, true, ?served) || !respond(?fixture, 1)
+        || !set_writable(?fixture.engine, 1, true, fixture.clock)) { ret 1; }
+
+    # the second frame is cut to fill the batch, which then takes nothing more
+    val idle:  usize = fixture.account.used[1];
+    val first: Offer = offer_data(?fixture.engine, 1, ?content[0], 2048, false, fixture.clock);
+    set_writable(?fixture.engine, 1, true, fixture.clock);
+    val second: Offer = offer_data(?fixture.engine, 1, ?content[0], 2048, false, fixture.clock);
+    if (first.consumed != 2048 || second.status != OFFER_PARTIAL
+        || second.consumed != 4096 - 2057 - 9 || fixture.engine.write_length != 4096
+        || writable_stream(?fixture.engine) != 0 || !drain_output(?fixture)
+        || fixture.engine.write_held || fixture.account.used[1] != idle) { ret 2; }
+
+    # an account with no room for the batch sends a frame at a time, and waits for
+    # nothing
+    fixture.account.budgets[1] = idle + 4095;
+    set_writable(?fixture.engine, 1, true, fixture.clock);
+    val lone: Offer = offer_data(?fixture.engine, 1, ?content[0], 2048, false, fixture.clock);
+    set_writable(?fixture.engine, 1, true, fixture.clock);
+    if (lone.consumed != 2048 || fixture.engine.memory_blocked
+        || offer_data(?fixture.engine, 1, ?content[0], 2048, false, fixture.clock).status
+        != OFFER_BLOCKED || fixture.engine.memory_blocked
+        || !pending_work(?fixture.engine)) { ret 3; }
+    if (!drain_output(?fixture) || fixture.account.used[1] != idle) { ret 4; }
+    ret 0;
+}
+
 test moved_stream__names_finished_responses_once {
     var fixture: Fixture;
     if (!served_handshake(?fixture)) { ret 1; }
@@ -5094,7 +5280,7 @@ test memory__connection_footprint_covers_peak {
         || connection_footprint(?fixture.source, far) != 0) { ret 2; }
     # everything the lane can hold at once fits a budget of exactly that
     fixture.account.budgets[1] = footprint;
-    if (!acquire_write(?fixture.engine) || !acquire_payload(?fixture.engine)
+    if (!acquire_write(?fixture.engine, 9, false) || !acquire_payload(?fixture.engine)
         || !acquire_encoder(?fixture.engine)) { ret 3; }
     var old: usize = 0;
     for (fixture.engine.stream_capacity < 40) {
@@ -6078,16 +6264,18 @@ test peer_close__trailing_frame_still_handled {
 # reads the frames the engine writes until it has none left
 #[testing]
 fun drain_resets(fixture: *Fixture, codes: *u32, capacity: usize, total: *usize) bool {
-    for (submit_write(?fixture.engine, fixture.clock)) {
-        if (fixture.io.write_buffer[3] == frame.FRAME_RESET_STREAM) {
-            val id: usize = read_u32(?fixture.io.write_buffer[5])::usize;
+    var sent:  [128]Sent;
+    var count: usize = 0;
+    if (!drain_frames(fixture, ?sent[0], 128, ?count)) { ret false; }
+    var i: usize = 0;
+    for (i < count) {
+        if (sent[i].typ == frame.FRAME_RESET_STREAM) {
+            val id: usize = sent[i].stream::usize;
             if (id >= capacity)           { ret false; }
-            if (codes[id] == H2_NO_ERROR) { codes[id] = read_u32(?fixture.io.write_buffer[9]); }
+            if (codes[id] == H2_NO_ERROR) { codes[id] = sent[i].value; }
             @total = @total + 1;
         }
-        var completion: transport.Completion = transport.completed(
-            fixture.io.write_token, transport.WRITE, fixture.io.write_length);
-        if (complete_io(?fixture.engine, ?completion, fixture.clock).kind == EVENT_ERROR) { ret false; }
+        i = i + 1;
     }
     ret true;
 }
