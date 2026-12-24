@@ -300,7 +300,8 @@ pub rec Stream {
     retry_pending:   bool;
     pending_reset:   u32;
     reset_code:      u32;
-    # the code of a RST_STREAM still to be framed, or H2_NO_ERROR
+    # a RST_STREAM still to be framed, and its code
+    owes_reset: bool;
     owed_reset: u32;
     live:       bool;
     moved:      bool;
@@ -614,6 +615,7 @@ fun reset_stream(stream: *Stream) {
     stream.retry_pending            = false;
     stream.pending_reset            = H2_NO_ERROR;
     stream.reset_code               = H2_NO_ERROR;
+    stream.owes_reset               = false;
     stream.owed_reset               = H2_NO_ERROR;
     stream.live                     = false;
     stream.moved                    = false;
@@ -1212,7 +1214,7 @@ fun refresh_stream(engine: *Engine, stream: *Stream) {
     list_set(engine, LIST_WRITABLE, stream, schedulable(stream));
     list_set(engine, LIST_EXCHANGE, stream, exchange_tracked(stream));
     list_set(engine, LIST_MOVED, stream, stream.live && stream.moved);
-    list_set(engine, LIST_RESET, stream, stream.owed_reset != H2_NO_ERROR);
+    list_set(engine, LIST_RESET, stream, stream.owes_reset);
     list_set(engine, LIST_ENDING, stream, stream.live && stream.ending
         && stream.state != STREAM_CLOSED);
     timed_set(engine, LIST_REQUEST, stream, peer_owes(stream),
@@ -1283,7 +1285,7 @@ fun allocate_stream(engine: *Engine, id: u32, initiated_local: bool,
 # is in use until the refusal it leads to is framed
 fun allocate_reserve(engine: *Engine, id: u32, initial_state: StreamState) *Stream {
     if (engine.next_generation == 0 || engine.reserve.live
-        || engine.reserve.owed_reset != H2_NO_ERROR) { ret nil; }
+        || engine.reserve.owes_reset) { ret nil; }
     val stream: *Stream = visit(engine, RESERVE_SLOT);
     reset_stream(stream);
     stream.memory = engine.refused_memory;
@@ -1400,12 +1402,14 @@ fun read_u31(input: *u8) u32 {
 # a stream's record keeps the reset it owes, so however many end at once each has
 # its place. `mark_closed` or `refresh_stream` follows
 fun owe_reset(stream: *Stream, code: u32) {
-    if (stream.owed_reset == H2_NO_ERROR) { stream.owed_reset = code; }
+    if (stream.owes_reset) { ret; }
+    stream.owes_reset = true;
+    stream.owed_reset = code;
 }
 
 # the reset is framed or dropped, and the slot of a released stream is free
 fun settle_reset(engine: *Engine, stream: *Stream) {
-    stream.owed_reset = H2_NO_ERROR;
+    stream.owes_reset = false;
     refresh_stream(engine, stream);
     if (!stream.live) {
         stream.id = 0;
@@ -1431,7 +1435,7 @@ fun reset_unknown(engine: *Engine, id: u32) Event {
 # leaves: a control frame, with one kept for a goaway, or a refusal
 fun answers_full(engine: *Engine) bool {
     ret engine.control_count + 2 > engine.control_capacity
-        || (!engine.reserve.live && engine.reserve.owed_reset != H2_NO_ERROR);
+        || (!engine.reserve.live && engine.reserve.owes_reset);
 }
 
 fun queue_window(engine: *Engine, id: u32, increment: u32) bool {
@@ -1786,7 +1790,8 @@ pub fun release_stream(engine: *Engine, id: u32, generation: u64, now: time.Inst
         && stream.exchange.state != exchange.TIMED_OUT_STATE
         && stream.exchange.state != exchange.FAILED_STATE)) { ret false; }
     if (engine.active_streams != 0) { engine.active_streams = engine.active_streams - 1; }
-    val owed: u32 = stream.owed_reset;
+    val owes: bool = stream.owes_reset;
+    val owed: u32  = stream.owed_reset;
     # what nobody read is still owed to the connection's window
     engine.consumed_pending = engine.consumed_pending + stream.kept_length::u32;
     release_all_kept(engine, stream);
@@ -1795,12 +1800,13 @@ pub fun release_stream(engine: *Engine, id: u32, generation: u64, now: time.Inst
     release_stream_memory(engine, stream);
     index_remove(engine, stream);
     # a slot that owes a reset keeps what frames it, and settle_reset frees it
-    if (owed != H2_NO_ERROR) {
+    if (owes) {
         stream.id         = id;
+        stream.owes_reset = true;
         stream.owed_reset = owed;
     }
     refresh_stream(engine, stream);
-    if (owed == H2_NO_ERROR) { release_slot(engine, stream); }
+    if (!owes) { release_slot(engine, stream); }
     if (engine.active_streams == 0) {
         engine.now           = deadline.latest(engine.now, now);
         engine.idle_deadline = deadline.after(engine.now, engine.configured.idle_timeout_ns);
@@ -3511,6 +3517,25 @@ pub fun cancel_stream(engine: *Engine, id: u32, code: u32) bool {
     if (stream.exchange != nil) { exchange.close_exchange(stream.exchange, local_reset(code)); }
     mark_closed(engine, stream);
     stream.reset_code = code;
+    ret true;
+}
+
+# asks the peer to send no more of a stream whose own half has ended, with `code`,
+# and leaves its exchange alone. a server that answered without the whole request
+# says H2_NO_ERROR (rfc 9113 section 8.1). HTTP/2 resets both halves or none, so
+# this waits for the response to leave. what came and was not read is dropped, a
+# held EVENT_DATA with it, and the stream is closed. false when either half is not
+# as it needs to be, or while another event of the stream is held
+pub fun stop_receiving(engine: *Engine, id: u32, code: u32) bool {
+    val stream: *Stream = stream_for(engine, id);
+    if (stream == nil || stream.state != STREAM_HALF_CLOSED_LOCAL
+        || engine.header_slot == stream.slot
+        || (engine.held && engine.held_stream == id && engine.held_kind != EVENT_DATA)
+        || !skip_data(engine, id)) { ret false; }
+    owe_reset(stream, code);
+    stream.reset_code = code;
+    stream.moved      = true;
+    mark_closed(engine, stream);
     ret true;
 }
 
@@ -5737,6 +5762,32 @@ test keep_data__other_streams_read_on {
     fixture.account.budgets[0] = budget;
     if (!keep_data(?fixture.engine, 1) || !skip_data(?fixture.engine, 1)
         || arrived_data(?fixture.engine, 1) != 0 || fixture.account.held != idle) { ret 9; }
+    ret 0;
+}
+
+# a request answered before its body has come is stopped without an error, once
+# the answer has left, and its window comes back
+test stop_receiving__after_the_response_has_left {
+    var fixture: Fixture;
+    var storage: ExchangeMemory;
+    if (!served_handshake(?fixture) || !open_request(?fixture, 1, false, ?storage)) { ret 1; }
+    val window: i64 = fixture.engine.recv_window + fixture.engine.consumed_pending::i64;
+    var bytes:  [4]u8;
+    if (receive_frame(?fixture, frame.FRAME_DATA, 0, 1, ?bytes[0], 2).kind != EVENT_DATA
+        || !keep_data(?fixture.engine, 1)
+        || receive_frame(?fixture, frame.FRAME_DATA, 0, 1, ?bytes[0], 2).kind != EVENT_DATA
+        || stop_receiving(?fixture.engine, 1, H2_NO_ERROR)) { ret 2; }
+    stream_for(?fixture.engine, 1).state = STREAM_HALF_CLOSED_LOCAL;
+    val before: exchange.State = storage.exchange.state;
+    if (!stop_receiving(?fixture.engine, 1, H2_NO_ERROR) || fixture.engine.held
+        || stream_for(?fixture.engine, 1).state != STREAM_CLOSED
+        || storage.exchange.state != before
+        || fixture.engine.recv_window + fixture.engine.consumed_pending::i64 != window
+        || stop_receiving(?fixture.engine, 1, H2_NO_ERROR)) { ret 3; }
+    if (!submit_write(?fixture.engine, fixture.clock)
+        || fixture.io.write_buffer[3] != frame.FRAME_RESET_STREAM
+        || read_u32(?fixture.io.write_buffer[5]) != 1
+        || read_u32(?fixture.io.write_buffer[9]) != H2_NO_ERROR) { ret 4; }
     ret 0;
 }
 

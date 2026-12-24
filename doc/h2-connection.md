@@ -276,6 +276,10 @@ A host that cancels an exchange scope it owns must call `cancel_stream` for that
 stream. The call is O(1). It queues RST_STREAM, cancels the bound exchange, and
 closes the stream. The engine cannot learn about a scope change any other way.
 
+A server that has sent a complete response while its client still sends the body
+calls `stop_receiving` with `H2_NO_ERROR`. The client is told to stop, what had
+arrived unread is dropped, and the exchange is left as it is.
+
 `tick` is only the fallback for scopes cancelled elsewhere. It walks the exchange
 list, which costs O(open exchange-bound streams), and it reports the first
 cancelled one, after any expired deadline. Call it from a timer, not once per event.
