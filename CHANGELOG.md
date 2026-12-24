@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `h2.send_headers` sends a server's 1xx head (#255). It goes out as HEADERS that doesn't end the stream, and the stream still owes its final head. It used to be refused as a malformed response, so HTTP/2 had no `100 Continue` and no `103 Early Hints`. One that would end the stream is refused.
+
 ## [0.29.0] - 2026-12-24
 
 ### Added

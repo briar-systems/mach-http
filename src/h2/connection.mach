@@ -387,60 +387,62 @@ pub rec Engine {
     header_output_end_stream:  bool;
     header_output_first:       bool;
     header_output_push:        bool;
-    controls:                  *Control;
-    control_capacity:          usize;
-    control_head:              usize;
-    control_count:             usize;
-    read_buffer:               *u8;
-    read_capacity:             usize;
-    input_length:              usize;
-    input_offset:              usize;
-    input_eof:                 bool;
-    peer_closed_reported:      bool;
-    read_pending:              bool;
-    read_token:                transport.Token;
-    write_buffer:              *u8;
-    write_capacity:            usize;
-    write_chunk:               buffers.Chunk;
-    write_held:                bool;
-    write_length:              usize;
-    write_offset:              usize;
-    write_pending:             bool;
-    write_token:               transport.Token;
-    write_kind:                u8;
-    write_stream:              u32;
-    write_end_stream:          bool;
-    write_header_bytes:        usize;
-    held:                      bool;
-    held_kind:                 EventKind;
-    held_stream:               u32;
-    held_headers:              HeaderBlock;
-    held_data:                 *u8;
-    held_length:               usize;
-    held_end_stream:           bool;
-    pending_end_stream:        u32;
-    remote_goaway_last:        u32;
-    local_goaway_last:         u32;
-    goaway_received:           bool;
-    goaway_sent:               bool;
-    final_goaway_sent:         bool;
-    graceful:                  bool;
-    send_window:               i64;
-    recv_window:               i64;
-    consumed_pending:          u32;
-    scheduled_stream:          u32;
-    close_pending:             bool;
-    close_token:               transport.Token;
-    error:                     Error;
-    h2_error:                  u32;
-    now:                       time.Instant;
-    total_deadline:            deadline.Deadline;
-    wait_deadline:             deadline.Deadline;
-    idle_deadline:             deadline.Deadline;
-    header_deadline:           deadline.Deadline;
-    write_deadline:            deadline.Deadline;
-    window_deadline:           deadline.Deadline;
-    initialized:               bool;
+    # a 1xx head, which leaves its stream owing the final one
+    header_output_interim: bool;
+    controls:              *Control;
+    control_capacity:      usize;
+    control_head:          usize;
+    control_count:         usize;
+    read_buffer:           *u8;
+    read_capacity:         usize;
+    input_length:          usize;
+    input_offset:          usize;
+    input_eof:             bool;
+    peer_closed_reported:  bool;
+    read_pending:          bool;
+    read_token:            transport.Token;
+    write_buffer:          *u8;
+    write_capacity:        usize;
+    write_chunk:           buffers.Chunk;
+    write_held:            bool;
+    write_length:          usize;
+    write_offset:          usize;
+    write_pending:         bool;
+    write_token:           transport.Token;
+    write_kind:            u8;
+    write_stream:          u32;
+    write_end_stream:      bool;
+    write_header_bytes:    usize;
+    held:                  bool;
+    held_kind:             EventKind;
+    held_stream:           u32;
+    held_headers:          HeaderBlock;
+    held_data:             *u8;
+    held_length:           usize;
+    held_end_stream:       bool;
+    pending_end_stream:    u32;
+    remote_goaway_last:    u32;
+    local_goaway_last:     u32;
+    goaway_received:       bool;
+    goaway_sent:           bool;
+    final_goaway_sent:     bool;
+    graceful:              bool;
+    send_window:           i64;
+    recv_window:           i64;
+    consumed_pending:      u32;
+    scheduled_stream:      u32;
+    close_pending:         bool;
+    close_token:           transport.Token;
+    error:                 Error;
+    h2_error:              u32;
+    now:                   time.Instant;
+    total_deadline:        deadline.Deadline;
+    wait_deadline:         deadline.Deadline;
+    idle_deadline:         deadline.Deadline;
+    header_deadline:       deadline.Deadline;
+    write_deadline:        deadline.Deadline;
+    window_deadline:       deadline.Deadline;
+    initialized:           bool;
 }
 
 val CLIENT_PREFACE:        *u8   = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
@@ -1502,6 +1504,7 @@ pub fun init(engine: *Engine, role: Role, connection_transport: *transport.Trans
     engine.header_output_end_stream  = false;
     engine.header_output_first       = false;
     engine.header_output_push        = false;
+    engine.header_output_interim     = false;
     engine.controls                  = controls;
     engine.control_capacity          = control_capacity;
     engine.control_head              = 0;
@@ -2107,7 +2110,7 @@ fun complete_output(engine: *Engine) {
                 if (engine.header_output_push) {
                     stream.push_promise_sent = true;
                 }
-                or {
+                or (!engine.header_output_interim) {
                     if (!stream.initial_headers_sent) { stream.initial_headers_sent = true; }
                     or                                { stream.trailers_sent = true; }
                     if (stream.state == STREAM_RESERVED_LOCAL) {
@@ -2124,6 +2127,7 @@ fun complete_output(engine: *Engine) {
             engine.header_output_stream      = 0;
             engine.header_output_wire_stream = 0;
             engine.header_output_push        = false;
+            engine.header_output_interim     = false;
             release_encoder(engine);
         }
     }
@@ -2955,9 +2959,13 @@ pub fun complete_io(engine: *Engine, completion: *transport.Completion,
     ret event(engine, EVENT_CLOSED);
 }
 
-fun outbound_header_kind(engine: *Engine, stream: *Stream) u8 {
+# a pushed response has no interim head, since its first head is what opens it
+fun outbound_header_kind(engine: *Engine, stream: *Stream,
+    items: *field.Field, count: usize) u8 {
     if (stream.initial_headers_sent)                     { ret HEADER_TRAILERS; }
     if (engine.role == CLIENT && stream.initiated_local) { ret HEADER_REQUEST; }
+    if (engine.role == SERVER && !stream.initiated_local
+        && section.informational(items, count, false)) { ret HEADER_INFORMATIONAL; }
     ret HEADER_RESPONSE;
 }
 
@@ -3034,7 +3042,7 @@ pub fun send_headers(engine: *Engine, id: u32, items: *field.Field,
         ret Offer{status: OFFER_BLOCKED, consumed: 0, produced: 0,
             stream_id: id, error: ERROR_STATE};
     }
-    val kind:    u8    = outbound_header_kind(engine, stream);
+    val kind:    u8    = outbound_header_kind(engine, stream, items, count);
     var checked: HeaderBlock;
     var maximum: usize = engine.configured.hpack.max_header_list_bytes;
     if (engine.peer.max_header_list_size != 0xffffffff
@@ -3043,6 +3051,7 @@ pub fun send_headers(engine: *Engine, id: u32, items: *field.Field,
     }
     if (!section.validate(items, count, kind,
         engine.peer.enable_connect_protocol == 1, maximum, false, ?checked)
+        || (kind == HEADER_INFORMATIONAL && end_stream)
         || (end_stream && checked.has_content_length && checked.content_length != 0
         && !(kind == HEADER_RESPONSE && stream.exchange != nil
         && stream.exchange.request.method.kind == method.HEAD)
@@ -3059,7 +3068,8 @@ pub fun send_headers(engine: *Engine, id: u32, items: *field.Field,
     engine.header_output_wire_stream = id;
     engine.header_output_end_stream  = end_stream;
     engine.header_output_push        = false;
-    if (kind != HEADER_TRAILERS) {
+    engine.header_output_interim     = kind == HEADER_INFORMATIONAL;
+    if (kind != HEADER_TRAILERS && kind != HEADER_INFORMATIONAL) {
         stream.outbound_has_length      = checked.has_content_length;
         stream.outbound_declared_length = checked.content_length;
         stream.outbound_body_forbidden  = kind == HEADER_RESPONSE
@@ -4162,6 +4172,50 @@ test headers__malformed_resets_stream_and_compression_error_fails {
         || compression.code != H2_COMPRESSION_ERROR
         || fixture.engine.h2_error != H2_COMPRESSION_ERROR
         || fixture.engine.state != FAILED) { ret 5; }
+    ret 0;
+}
+
+test send_headers__interim_heads_precede_the_final_one {
+    var fixture: Fixture;
+    if (!make_fixture(?fixture, SERVER, test_config())
+        || server_handshake(?fixture).kind != EVENT_SETTINGS
+        || !drain_output(?fixture)) { ret 1; }
+    var block: [6]u8;
+    block[0] = 0x82;
+    block[1] = 0x86;
+    block[2] = 0x84;
+    block[3] = 0x01;
+    block[4] = 0x01;
+    block[5] = 'x';
+    val request: Event = receive_frame(?fixture, frame.FRAME_HEADERS,
+        frame.FLAG_END_HEADERS, 1, ?block[0], 6);
+    var storage: ExchangeMemory;
+    if (request.kind != EVENT_REQUEST_HEADERS
+        || !make_exchange(?storage, request.generation, 1)
+        || !bind_exchange(?fixture.engine, 1, ?storage.exchange)
+        || !release_event(?fixture.engine, 1, request.generation)) { ret 2; }
+    val stream: *Stream = stream_for(?fixture.engine, 1);
+    var head:   [1]field.Field;
+    head[0] = field.Field{name: view.view(":status", 7),
+        value: view.view("100", 3), sensitive: false};
+    if (send_headers(?fixture.engine, 1, ?head[0], 1, true, true).status != OFFER_ERROR
+        || stream.state != STREAM_OPEN) { ret 3; }
+
+    # each goes out as HEADERS that does not end the stream
+    var sent: usize = 0;
+    for (sent < 2) {
+        if (send_headers(?fixture.engine, 1, ?head[0], 1, false, true).status != OFFER_OUTPUT
+            || fixture.engine.write_buffer[3] != frame.FRAME_HEADERS
+            || fixture.engine.write_buffer[4] != frame.FLAG_END_HEADERS) { ret 4; }
+        if (!drain_output(?fixture) || stream.initial_headers_sent
+            || stream.trailers_sent) { ret 5; }
+        sent = sent + 1;
+    }
+
+    head[0].value = view.view("204", 3);
+    if (send_headers(?fixture.engine, 1, ?head[0], 1, true, true).status != OFFER_OUTPUT
+        || !drain_output(?fixture) || !stream.initial_headers_sent
+        || stream.state != STREAM_HALF_CLOSED_LOCAL) { ret 6; }
     ret 0;
 }
 
