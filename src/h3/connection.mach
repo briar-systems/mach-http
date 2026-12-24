@@ -1533,9 +1533,9 @@ fun allocate_stream[T](engine: *Engine[T], value: StreamHandle,
     ret start_stream[T](engine, stream, value, local, kind);
 }
 
-# returns a slot and its buffers. a still-queued slot stays queued and is
-# skipped when popped, or serviced as its successor if reused first.
-# takes a stream out of every list and gives its buffers back, but not its record
+# takes a stream out of every list and gives its buffers back, but not its
+# record. a still-queued slot stays queued and is skipped when popped, or
+# serviced as its successor if reused first
 fun clear_stream[T](engine: *Engine[T], stream: *Stream) {
     index_remove[T](engine, stream);
     blocked_unlink[T](engine, stream);
@@ -2329,15 +2329,15 @@ fun reject_request[T](engine: *Engine[T], value: StreamHandle) Event {
 
 # a peer unidirectional stream may be critical, so a refused record parks it
 # unread in the transport rather than refusing it. the account is registered for
-# a wake-up and a released stream frees a record too. at the cap a record is
-# always free, since requests never hold more than max_requests of them
+# a wake-up and a released stream frees a record too. at the cap only streams
+# still settling can hold the last records, and memory would not help
 fun place_unidirectional[T](engine: *Engine[T], value: StreamHandle) Event {
     if (engine.active_peer_unidirectional
         >= engine.configured.max_peer_unidirectional) {
         ret fail_connection[T](engine, ERROR_LIMIT, H3_EXCESSIVE_LOAD);
     }
     if (engine.free_head == NO_SLOT && !grow_streams[T](engine, true)) {
-        engine.memory_refused = true;
+        engine.memory_refused = engine.stream_capacity < max_streams(engine.configured);
         ret park_peer[T](engine, value);
     }
     val incoming: *Stream = allocate_stream[T](engine, value, false, STREAM_UNKNOWN);
@@ -5087,6 +5087,40 @@ test rejected__burst_keeps_connection {
         || fixture.engine.state != OPEN || fixture.io.close_calls != 0) { ret 8; }
     val served: *Stream = stream_for[TestTransport](?fixture.engine, 0);
     if (served == nil || served.state != STREAM_OPEN) { ret 9; }
+    ret 0;
+}
+
+# records of settling streams can fill the table. a peer stream then waits for
+# one of them to settle, and not for memory
+test place_unidirectional__full_table_waits_for_settling {
+    var configured: Config = test_config();
+    configured.max_requests = 1;
+    var fixture: Fixture;
+    if (!make_fixture(?fixture, SERVER, configured)
+        || server_handshake(?fixture).kind != EVENT_SETTINGS) { ret 1; }
+    var bytes:  [16]u8;
+    val length: usize = static_request(?bytes[0], 16);
+    var id:     u64   = 0;
+    for (fixture.engine.free_head != NO_SLOT
+        || fixture.engine.stream_capacity < max_streams(configured)) {
+        if (id == 64 || peer_stream(?fixture, id, ?bytes[0], length, false) == nil) { ret 2; }
+        val opened: Event = drive(?fixture, EVENT_REQUEST_HEADERS, 32);
+        if (opened.kind != EVENT_REQUEST_HEADERS
+            || !cancel_stream[TestTransport](?fixture.engine, id, H3_REQUEST_CANCELLED)
+            || !release_event[TestTransport](?fixture.engine, id, opened.generation)
+            || !release_stream[TestTransport](?fixture.engine, id, opened.generation)) { ret 3; }
+        id = id + 4;
+    }
+    var encoder: [1]u8;
+    encoder[0] = frame.STREAM_QPACK_ENCODER::u8;
+    if (peer_stream(?fixture, 6, ?encoder[0], 1, false) == nil) { ret 4; }
+    if (drive(?fixture, EVENT_MEMORY_BLOCKED, 8).kind != EVENT_NONE
+        || !fixture.engine.accept_parked) { ret 5; }
+    val settled: *TestWire = wire_for(?fixture, 0);
+    settled.reset_acked = true;
+    settled.stop_acked  = true;
+    if (drive(?fixture, EVENT_ERROR, 8).kind != EVENT_NONE || fixture.engine.accept_parked
+        || stream_for[TestTransport](?fixture.engine, 6) == nil) { ret 6; }
     ret 0;
 }
 
