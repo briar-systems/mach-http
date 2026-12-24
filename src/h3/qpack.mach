@@ -369,6 +369,54 @@ pub fun static_entry(index: usize) Entry {
     ret STATIC[index];
 }
 
+# an empty table that holds no memory. it takes capacity changes, and an insert
+# needs `table_bind` first
+pub fun table_open(table: *DynamicTable, max_capacity: usize) bool {
+    if (table == nil || table.valid) { ret false; }
+    var blank: DynamicTable;
+    @table             = blank;
+    table.max_capacity = max_capacity;
+    table.generation   = 1;
+    table.valid        = true;
+    ret true;
+}
+
+# the entries a table of `max_capacity` bytes can hold, each at least 32 bytes
+pub fun table_entries(max_capacity: usize) usize {
+    if (max_capacity < 32) { ret 1; }
+    ret max_capacity / 32;
+}
+
+# gives an open table without memory the buffers its entries live in, which
+# stay the table's until `table_unbind`
+pub fun table_bind(table: *DynamicTable, entries: *Entry, entry_capacity: usize,
+    storage: *u8, storage_capacity: usize, scratch: *u8, scratch_capacity: usize) bool {
+    if (table == nil || !table.valid || table.items != nil
+        || entries == nil || entry_capacity == 0 || storage == nil || scratch == nil
+        || table.max_capacity > storage_capacity
+        || table.max_capacity > scratch_capacity) { ret false; }
+    table.items            = entries;
+    table.entry_capacity   = entry_capacity;
+    table.storage          = storage;
+    table.storage_capacity = storage_capacity;
+    table.scratch          = scratch;
+    table.scratch_capacity = scratch_capacity;
+    ret true;
+}
+
+# takes the buffers of a table that holds no entry back. its capacity and its
+# insert count stay
+pub fun table_unbind(table: *DynamicTable) bool {
+    if (table == nil || !table.valid || table.items == nil || table.count != 0) { ret false; }
+    table.items            = nil;
+    table.entry_capacity   = 0;
+    table.storage          = nil;
+    table.storage_capacity = 0;
+    table.scratch          = nil;
+    table.scratch_capacity = 0;
+    ret true;
+}
+
 pub fun table_init(table: *DynamicTable, entries: *Entry, entry_capacity: usize,
     storage: *u8, storage_capacity: usize, scratch: *u8,
     scratch_capacity: usize, max_capacity: usize) bool {
@@ -378,22 +426,9 @@ pub fun table_init(table: *DynamicTable, entries: *Entry, entry_capacity: usize,
         || storage == nil || scratch == nil))) {
         ret false;
     }
-    table.items            = entries;
-    table.entry_capacity   = entry_capacity;
-    table.count            = 0;
-    table.storage          = storage;
-    table.storage_capacity = storage_capacity;
-    table.storage_length   = 0;
-    table.scratch          = scratch;
-    table.scratch_capacity = scratch_capacity;
-    table.bytes            = 0;
-    table.capacity         = 0;
-    table.max_capacity     = max_capacity;
-    table.insert_count     = 0;
-    table.dropped_count    = 0;
-    table.generation       = 1;
-    table.valid            = true;
-    ret true;
+    ret table_open(table, max_capacity) && (max_capacity == 0
+        || table_bind(table, entries, entry_capacity, storage, storage_capacity,
+        scratch, scratch_capacity));
 }
 
 fun table_evict_one(table: *DynamicTable) bool {
@@ -465,9 +500,8 @@ fun table_store(table: *DynamicTable, name: view.View, value: view.View, fold: b
         ret ERROR_STATE;
     }
     val size: usize = entry_size(name, value);
-    if (size == (-1)::usize || size > table.capacity || table.entry_capacity == 0) {
-        ret ERROR_TABLE_CAPACITY;
-    }
+    if (size == (-1)::usize || size > table.capacity) { ret ERROR_TABLE_CAPACITY; }
+    if (table.items == nil)                           { ret ERROR_STATE; }
     val physical:      usize = name.len + value.len;
     val storage_start: usize = table.storage::usize;
     if (storage_start > (-1)::usize - table.storage_length) { ret ERROR_STATE; }
@@ -554,27 +588,34 @@ pub fun state(table: *DynamicTable, sections: *Sections) State {
         blocked_streams: blocked, table_bytes: table.bytes};
 }
 
-pub fun sections_init(sections: *Sections, items: *Section, capacity: usize,
-    references: *Reference, reference_capacity: usize, table: *DynamicTable,
-    limits: Limits) bool {
+# outstanding sections that hold no memory. a section that uses the dynamic
+# table needs `sections_bind` first
+pub fun sections_open(sections: *Sections, table: *DynamicTable, limits: Limits) bool {
     if (sections == nil || sections.valid || !limits_valid(limits)
-        || items == nil || capacity < limits.max_outstanding_sections
-        || references == nil || reference_capacity < limits.max_references
         || table == nil || !table.valid
         || table.max_capacity > limits.max_table_capacity) { ret false; }
-    sections.items               = items;
-    sections.capacity            = capacity;
+    var blank: Sections;
+    @sections                    = blank;
     sections.section_limit       = limits.max_outstanding_sections;
-    sections.references          = references;
-    sections.reference_capacity  = reference_capacity;
     sections.reference_limit     = limits.max_references;
     sections.table               = table;
-    sections.count               = 0;
-    sections.blocked_count       = 0;
-    sections.known_received      = 0;
     sections.next_sequence       = 1;
     sections.max_blocked_streams = limits.max_blocked_streams;
     sections.valid               = true;
+    ret true;
+}
+
+# gives open sections without memory the arrays they are tracked in, which stay
+# theirs until `sections_unbind`
+pub fun sections_bind(sections: *Sections, items: *Section, capacity: usize,
+    references: *Reference, reference_capacity: usize) bool {
+    if (sections == nil || !sections.valid || sections.items != nil
+        || items == nil || capacity < sections.section_limit
+        || references == nil || reference_capacity < sections.reference_limit) { ret false; }
+    sections.items              = items;
+    sections.capacity           = capacity;
+    sections.references         = references;
+    sections.reference_capacity = reference_capacity;
     var i: usize = 0;
     for (i < capacity) {
         sections.items[i].active = false;
@@ -588,6 +629,33 @@ pub fun sections_init(sections: *Sections, items: *Section, capacity: usize,
     ret true;
 }
 
+# takes the arrays back once no section is outstanding. what the peer has
+# acknowledged stays
+pub fun sections_unbind(sections: *Sections) bool {
+    if (sections == nil || !sections.valid || sections.items == nil
+        || sections.count != 0) { ret false; }
+    sections.items              = nil;
+    sections.capacity           = 0;
+    sections.references         = nil;
+    sections.reference_capacity = 0;
+    ret true;
+}
+
+pub fun sections_init(sections: *Sections, items: *Section, capacity: usize,
+    references: *Reference, reference_capacity: usize, table: *DynamicTable,
+    limits: Limits) bool {
+    if (items == nil || capacity < limits.max_outstanding_sections
+        || references == nil || reference_capacity < limits.max_references) { ret false; }
+    ret sections_open(sections, table, limits)
+        && sections_bind(sections, items, capacity, references, reference_capacity);
+}
+
+# the slots that can hold a section, none while no memory is bound
+fun section_slots(sections: *Sections) usize {
+    if (sections.items == nil) { ret 0; }
+    ret sections.section_limit;
+}
+
 fun sections_compatible(sections: *Sections, table: *DynamicTable,
     limits: Limits) bool {
     ret sections != nil && sections.valid && table != nil && table.valid
@@ -599,7 +667,7 @@ fun sections_compatible(sections: *Sections, table: *DynamicTable,
 
 fun stream_blocked(sections: *Sections, stream_id: u64, except: usize) bool {
     var i: usize = 0;
-    for (i < sections.section_limit) {
+    for (i < section_slots(sections)) {
         if (i != except && sections.items[i].active && sections.items[i].blocked
             && sections.items[i].stream_id == stream_id) { ret true; }
         i = i + 1;
@@ -615,11 +683,12 @@ fun allocate_section(sections: *Sections, stream_id: u64,
     }
     if (blocked && !stream_blocked(sections, stream_id, (-1)::usize)
         && sections.blocked_count >= sections.max_blocked_streams) { ret (-1)::usize; }
-    var slot: usize = 0;
-    for (slot < sections.section_limit && sections.items[slot].active) {
+    var slot:  usize = 0;
+    val slots: usize = section_slots(sections);
+    for (slot < slots && sections.items[slot].active) {
         slot = slot + 1;
     }
-    if (slot == sections.section_limit) { ret (-1)::usize; }
+    if (slot == slots) { ret (-1)::usize; }
     sections.items[slot] = Section{stream_id: stream_id,
         required_insert_count: required, base: base,
         sequence:              sections.next_sequence, blocked: blocked, active: true};
@@ -632,7 +701,7 @@ fun allocate_section(sections: *Sections, stream_id: u64,
 }
 
 fun release_section(sections: *Sections, slot: usize) bool {
-    if (sections == nil || !sections.valid || slot >= sections.section_limit
+    if (sections == nil || !sections.valid || slot >= section_slots(sections)
         || !sections.items[slot].active) { ret false; }
     val stream_id:   u64   = sections.items[slot].stream_id;
     val was_blocked: bool  = sections.items[slot].blocked;
@@ -679,7 +748,7 @@ pub fun sections_unblock(sections: *Sections) usize {
     if (sections == nil || !sections.valid) { ret 0; }
     var changed: usize = 0;
     var i:       usize = 0;
-    for (i < sections.section_limit) {
+    for (i < section_slots(sections)) {
         if (sections.items[i].active && sections.items[i].blocked
             && sections.items[i].required_insert_count <= sections.table.insert_count) {
             val stream_id: u64 = sections.items[i].stream_id;
@@ -699,7 +768,7 @@ pub fun sections_acknowledge(sections: *Sections, stream_id: u64) Error {
     var slot:     usize = (-1)::usize;
     var sequence: u64   = (-1)::u64;
     var i:        usize = 0;
-    for (i < sections.section_limit) {
+    for (i < section_slots(sections)) {
         if (sections.items[i].active && sections.items[i].stream_id == stream_id
             && sections.items[i].required_insert_count != 0
             && sections.items[i].sequence < sequence) {
@@ -723,7 +792,7 @@ pub fun sections_acknowledge(sections: *Sections, stream_id: u64) Error {
 pub fun sections_cancel(sections: *Sections, stream_id: u64) Error {
     if (sections == nil || !sections.valid) { ret ERROR_STATE; }
     var i: usize = 0;
-    for (i < sections.section_limit) {
+    for (i < section_slots(sections)) {
         if (sections.items[i].active && sections.items[i].stream_id == stream_id) {
             release_section(sections, i);
         }
@@ -986,6 +1055,17 @@ fun parse_encoder_instruction(decoder: *EncoderStreamDecoder) Instruction {
     }
     ret instruction_result(INSTRUCTION_COMPLETE, INSTRUCTION_DUPLICATE,
         integer.next, integer.value, decoder.table.insert_count - 1, ERROR_NONE);
+}
+
+# whether the instruction the next bytes belong to inserts an entry, so the
+# table must have memory before they are fed. every one but a capacity change does
+pub fun encoder_stream_inserts(decoder: *EncoderStreamDecoder, input: *u8,
+    length: usize) bool {
+    if (decoder == nil || !decoder.initialized) { ret false; }
+    var first: u8 = 0x20;
+    if (decoder.input_length != 0)   { first = decoder.input[0]; }
+    or (input != nil && length != 0) { first = input[0]; }
+    ret (first & 0xe0) != 0x20;
 }
 
 pub fun encoder_stream_feed(decoder: *EncoderStreamDecoder, input: *u8,
@@ -1492,6 +1572,15 @@ fun decode_section(decoder: *FieldDecoder) Decode {
     decoder.blocked  = false;
     decoder.finished = true;
     ret decode_result(DECODE_COMPLETE, decoder, 0, ERROR_NONE);
+}
+
+# whether the section the next bytes belong to uses the dynamic table, so its
+# sections must have memory before they are fed. its first byte is zero exactly
+# when its Required Insert Count is
+pub fun field_decoder_dynamic(decoder: *FieldDecoder, input: *u8, length: usize) bool {
+    if (decoder == nil || !decoder.initialized) { ret false; }
+    if (decoder.encoded_length != 0)            { ret decoder.encoded[0] != 0; }
+    ret input != nil && length != 0 && input[0] != 0;
 }
 
 pub fun field_decoder_feed(decoder: *FieldDecoder, input: *u8,

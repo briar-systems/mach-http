@@ -48,11 +48,21 @@ advertised in SETTINGS. Entry size is name bytes plus value bytes plus 32. Byte
 capacity, physical entry capacity, arena capacity, and the 62-bit insertion space are
 all enforced.
 
+A table can also exist without memory. `table_open` takes only the maximum capacity
+and accepts capacity changes. `table_bind` lends it the entry array and both arenas
+before the first insertion, and `table_unbind` takes them back once the table holds no
+entry, keeping its capacity and insertion count. `encoder_stream_inserts` says whether
+the next instruction needs a bound table. `table_init` opens and binds in one call.
+
 `Sections` binds permanently to one dynamic table and to the blocked-stream,
 outstanding-section, and reference limits supplied at initialization. Backing arrays
 may be larger than those limits, but the extra slots are never searched or allocated.
 Every field or decoder-stream codec must use the same table and an exactly compatible
 section policy.
+
+`sections_open`, `sections_bind` and `sections_unbind` do the same for the outstanding
+sections, which can be unbound while none is outstanding. `field_decoder_dynamic` says
+whether the next section needs them bound.
 
 ## Instruction streams
 
