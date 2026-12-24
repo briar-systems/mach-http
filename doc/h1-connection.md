@@ -92,6 +92,35 @@ The HTTP/1 engine does not bind `http.core.exchange.Exchange` into a slot. The
 owner maps an event identity to its application exchange and retains ownership of
 that exchange and its body operations.
 
+## Bodies sent from a file
+
+A body that is a range of an open file can leave without passing through a buffer.
+It takes two offers, and either may be missing:
+
+- The body's provider lends the range with `core.body.lend_file`. A reader that
+  wraps another does not lend, so what it does to the bytes still happens.
+- The transport's adapter has `submit_file`. An adapter that encrypts leaves it nil.
+
+A host tries `offer_file` first and reads when it answers `OFFER_BODY`:
+
+    offer_file(engine, slot, reader, most)
+        OFFER_OUTPUT   submit_write, and offer again once it completes
+        OFFER_BODY     body.read, and give the bytes to offer
+
+The first call puts the head out by itself, so a short body costs less in one `offer`
+with its head. Only a body framed by `Content-Length` goes out this way. A write may
+send less than it was asked to, and the next offer goes on from there. The end of the
+body is still told by `body.read`.
+
+The file is borrowed while `file_pending` is true. The reader can then be neither
+read nor finished, and its owner must not close the file. After a failure or a
+cancellation the write settles first, and then the reader may be cancelled.
+
+A transport may find that it cannot send this file. The write completes
+`IO_UNSUPPORTED` with nothing sent, the connection goes on, and `offer_file` answers
+`OFFER_BODY` from then on. A file that ends before its declared length fails the
+connection, since the head has promised the rest.
+
 ## Rejected request heads
 
 A server engine that cannot parse a request head (the request line or the header

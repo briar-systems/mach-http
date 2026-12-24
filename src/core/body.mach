@@ -1,5 +1,6 @@
 use http.core.field;
 use std.chrono.time;
+use std.io.stream;
 use std.sync.cancel;
 use std.types.bool.bool;
 use std.types.bool.false;
@@ -60,6 +61,8 @@ pub val OP_NONE:   Operation = 0;
 pub val OP_READ:   Operation = 1;
 pub val OP_WRITE:  Operation = 2;
 pub val OP_FINISH: Operation = 3;
+# a range of the body's file is on its way out, see `begin_send`
+pub val OP_SEND: Operation = 4;
 
 pub rec Limits {
     max_bytes:       u64;
@@ -82,6 +85,18 @@ pub def FinishFun:   fun(ptr, Mode, *field.Fields) Progress;
 pub def CompleteFun: fun(ptr, u64, *field.Fields) Progress;
 pub def ReleaseFun:  fun(ptr);
 
+# a range of an open file. the reader that lends it keeps the file open
+pub rec FileRange {
+    file:   stream.File;
+    offset: u64;
+    length: u64;
+}
+
+# where the rest of a body lies in its file, and how much of it was sent. a
+# provider that lends answers for every byte it has not yet given to a read
+pub def FileFun: fun(ptr) FileRange;
+pub def SentFun: fun(ptr, usize);
+
 # owner identifies the context provider and release returns its lease exactly once
 # readers stay fixed in memory and hold one provider lease until a terminal result
 pub rec Reader {
@@ -90,6 +105,8 @@ pub rec Reader {
     f_finish:        FinishFun;
     f_complete:      CompleteFun;
     f_release:       ReleaseFun;
+    f_file:          FileFun;
+    f_sent:          SentFun;
     state:           State;
     owner:           Owner;
     generation:      u64;
@@ -356,6 +373,7 @@ pub fun validate_reader(reader: *Reader, maximum: Limits, generation: u64) bool 
         || !valid_owner(reader.owner, reader.f_release)
         || (reader.state != OPEN && reader.state != DRAINING && reader.state != REJECTING && reader.state != CANCELLING)) { ret false; }
     if (reader.pending_kind == OP_NONE) { ret reader.pending_token == 0 && reader.pending_mode == 0; }
+    if (reader.pending_kind == OP_SEND) { ret reader.pending_token == 0 && reader.pending_mode == 0; }
     ret (reader.pending_kind == OP_READ || reader.pending_kind == OP_FINISH) && reader.pending_token != 0;
 }
 
@@ -524,11 +542,13 @@ fun valid_writer_finish(mode: Mode, result: Status) bool {
 }
 
 # every finish takes over a read still open, which its reader has given up. the
-# owner writes nothing to that read's buffer once `f_finish` was called
+# owner writes nothing to that read's buffer once `f_finish` was called. a send
+# is not taken over: the file is lent until `end_send`
 fun reader_finish(reader: *Reader, mode: Mode, expected_state: State) Progress {
     if (reader == nil || !reader.valid)   { ret invalid("invalid body reader"); }
     if (terminal(reader.terminal_status)) { ret reader_result(reader); }
-    if (reader.pending_kind == OP_FINISH && expected_state != CANCELLING) {
+    if (reader.pending_kind == OP_SEND
+        || (reader.pending_kind == OP_FINISH && expected_state != CANCELLING)) {
         ret invalid("body reader operation requires completion");
     }
     if (reader.state != OPEN && reader.state != expected_state
@@ -608,6 +628,71 @@ pub fun read(reader: *Reader, output: *u8, capacity: usize) Progress {
     if (allowed == 0 && capacity != 0 && reader.transferred < reader.limits.max_bytes
         && reader.chunks < reader.limits.max_chunks) { ret invalid("zero-sized body read"); }
     ret reader_read_result(reader, reader.f_read(reader.ctx, output, allowed, reader.trailers), allowed);
+}
+
+# let the rest of the body be sent straight from its file
+#
+# reads stay the way to take a body that is recorded, transformed or encrypted, so
+# lending is an offer and a consumer may never use it
+# ---
+# reader: a reader that was not read yet
+# f_file: where the rest of the body lies
+# f_sent: told how many bytes of it were sent
+# ret:    whether the reader took it
+pub fun lend_file(reader: *Reader, f_file: FileFun, f_sent: SentFun) bool {
+    if (reader == nil || !reader.valid || reader.state != OPEN || reader.transferred != 0
+        || f_file::usize == 0 || f_sent::usize == 0) { ret false; }
+    reader.f_file = f_file;
+    reader.f_sent = f_sent;
+    ret true;
+}
+
+# whether the reader offered its file. whether it can be sent is `begin_send`'s answer
+pub fun lends_file(reader: *Reader) bool {
+    ret reader != nil && reader.valid && reader.f_file::usize != 0;
+}
+
+# borrow the rest of the body as a range of its file, to be sent
+#
+# the reader is held until `end_send`: it can be neither read nor finished, so the
+# file stays open. nothing is borrowed when it answers false, and the body is read
+# ---
+# reader: the reader
+# output: given the range, which is never empty and stays within the reader's limits
+# ret:    whether the range was borrowed
+pub fun begin_send(reader: *Reader, output: *FileRange) bool {
+    if (reader == nil || output == nil || !reader.valid || reader.state != OPEN
+        || reader.pending_kind != OP_NONE || reader.f_file::usize == 0
+        || reader.transferred >= reader.limits.max_bytes
+        || reader.chunks >= reader.limits.max_chunks) { ret false; }
+    val reason: cancel.Reason = cancel.reason(reader.scope);
+    if (!(sel reason.active)) { ret false; }
+    var range:   FileRange = reader.f_file(reader.ctx);
+    val allowed: u64       = reader.limits.max_bytes - reader.transferred;
+    if (range.length > allowed) { range.length = allowed; }
+    if (range.length == 0)      { ret false; }
+    @output             = range;
+    reader.pending_kind = OP_SEND;
+    ret true;
+}
+
+# give the range back
+# ---
+# reader: the reader `begin_send` borrowed from
+# count:  how many bytes from the start of the range were sent, which may be none
+# ret:    data for what was sent, or how the body ended when the count is wrong
+pub fun end_send(reader: *Reader, count: usize) Progress {
+    if (reader == nil || !reader.valid || reader.pending_kind != OP_SEND) {
+        ret invalid("body reader has no send to complete");
+    }
+    reader.pending_kind = OP_NONE;
+    if (count == 0) { ret data(0); }
+    val left: u64 = reader.f_file(reader.ctx).length;
+    if (count::u64 > left) {
+        ret reader_terminal(reader, failed("body send reported an invalid count", REUSE_FORBIDDEN));
+    }
+    reader.f_sent(reader.ctx, count);
+    ret reader_read_result(reader, data(count), count);
 }
 
 pub fun write(writer: *Writer, input: *u8, length: usize) Progress {
@@ -1053,5 +1138,54 @@ test init_reader__requires_release_authority {
     empty.declared_length = 1;
     if (validate_reader(?empty, limits(8, 4, 2), 15)) { ret 3; }
     if (!operation_ok(cancel.dnit(?scope)))           { ret 4; }
+    ret 0;
+}
+
+#[testing]
+rec LentFile {
+    offset:   u64;
+    left:     u64;
+    released: bool;
+}
+
+#[testing]
+fun lent_rest(context: ptr) FileRange {
+    val source: *LentFile = context::*LentFile;
+    ret FileRange{offset: source.offset, length: source.left};
+}
+
+#[testing]
+fun lent_sent(context: ptr, count: usize) {
+    val source: *LentFile = context::*LentFile;
+    source.offset = source.offset + count::u64;
+    source.left   = source.left - count::u64;
+}
+
+#[testing]
+fun lent_release(context: ptr) {
+    val source: *LentFile = context::*LentFile;
+    source.released = true;
+}
+
+test begin_send__holds_the_reader_and_counts_what_left {
+    var scope: cancel.Scope;
+    cancel.make_root(?scope, opt[time.Instant].none{});
+    var source: LentFile = LentFile{offset: 7, left: 20};
+    # 12 of the 20 bytes are all the limits admit
+    var reader: Reader = init_reader(?source, test_read, test_finish, test_complete, lent_release,
+        OWNER_APPLICATION, 30, false, 0, limits(12, 4, 8), nil, ?scope);
+    var range: FileRange;
+    if (begin_send(?reader, ?range) || !lend_file(?reader, lent_rest, lent_sent)) { ret 1; }
+    if (!begin_send(?reader, ?range) || range.offset != 7 || range.length != 12
+        || begin_send(?reader, ?range)
+        || !validate_reader(?reader, limits(12, 4, 8), 30)) { ret 2; }
+    if (cancel_reader(?reader).status != INVALID || source.released) { ret 3; }
+    if (end_send(?reader, 5).count != 5 || reader.transferred != 5
+        || !begin_send(?reader, ?range) || range.offset != 12 || range.length != 7) { ret 4; }
+    # nothing sent changes nothing, and more than was there is an error
+    if (end_send(?reader, 0).status != DATA || source.offset != 12
+        || !begin_send(?reader, ?range)
+        || end_send(?reader, 16).status != ERROR || !source.released) { ret 5; }
+    if (!operation_ok(cancel.dnit(?scope))) { ret 6; }
     ret 0;
 }
