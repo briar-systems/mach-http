@@ -153,6 +153,10 @@ val INDEX_TOMBSTONE: usize = (-2)::usize;
 # the slot of the inline stream that decodes refused header blocks
 val RESERVE_SLOT: usize = (-3)::usize;
 
+# the buffer a stream's kept data takes: the small one for a body that fits it
+val KEPT_SMALL: usize = 4096;
+val KEPT_LARGE: usize = 16384;
+
 # the chunks of one decoding stream's set, see `stream_requests`
 pub val STREAM_BUFFERS: usize = 4;
 
@@ -191,6 +195,7 @@ pub rec Settings {
 # initial_streams:     stream records in the first chunk, taken at init
 # stream_lane:         the budget lane of per-stream decoder sets
 # connection_lane:     the budget lane of records, the index and transient buffers
+# data_lane:           the budget lane of data kept for its stream, see `keep_data`
 # header_timeout_ns:   a server's wait for its first request, and any header block
 # request_timeout_ns:  a stream's wait for the peer's half to close
 # idle_timeout_ns:     a connection with no live stream
@@ -209,6 +214,7 @@ pub rec Config {
     initial_streams:         usize;
     stream_lane:             u8;
     connection_lane:         u8;
+    data_lane:               u8;
     header_timeout_ns:       u64;
     request_timeout_ns:      u64;
     idle_timeout_ns:         u64;
@@ -229,6 +235,16 @@ pub rec StreamMemory {
     pending_capacity: usize;
     chunks:           [4]buffers.Chunk;
     held:             bool;
+}
+
+# one buffer of a stream's kept data. the record stands at the head of its own
+# chunk, and the bytes from `start` to `end` are still to be read
+rec Kept {
+    chunk:    buffers.Chunk;
+    next:     *Kept;
+    capacity: usize;
+    start:    usize;
+    end:      usize;
 }
 
 pub rec StreamIndexEntry {
@@ -271,15 +287,19 @@ pub rec Stream {
     send_window:              i64;
     recv_window:              i64;
     consumed_pending:         u32;
-    weight:                   u16;
-    writable:                 bool;
-    schedule_credit:          i64;
-    exchange:                 *exchange.Exchange;
-    decoder:                  hpack.Decoder;
-    memory:                   StreamMemory;
-    retry_pending:            bool;
-    pending_reset:            u32;
-    reset_code:               u32;
+    # data the host has not read yet, oldest buffer first
+    kept_first:      *Kept;
+    kept_last:       *Kept;
+    kept_length:     usize;
+    weight:          u16;
+    writable:        bool;
+    schedule_credit: i64;
+    exchange:        *exchange.Exchange;
+    decoder:         hpack.Decoder;
+    memory:          StreamMemory;
+    retry_pending:   bool;
+    pending_reset:   u32;
+    reset_code:      u32;
     # the code of a RST_STREAM still to be framed, or H2_NO_ERROR
     owed_reset: u32;
     live:       bool;
@@ -475,6 +495,7 @@ pub fun config_default() Config {
         initial_streams:         4,
         stream_lane:             0,
         connection_lane:         0,
+        data_lane:               0,
         header_timeout_ns:       10000000000,
         request_timeout_ns:      30000000000,
         idle_timeout_ns:         60000000000,
@@ -874,6 +895,41 @@ fun release_stream_memory(engine: *Engine, stream: *Stream) {
     }
     var unbound: StreamMemory;
     stream.memory = unbound;
+}
+
+fun kept_bytes(kept: *Kept) *u8 {
+    ret ?(kept::*u8)[$size_of(Kept)];
+}
+
+# drops the oldest buffer of a stream's kept data
+fun release_kept(engine: *Engine, stream: *Stream) {
+    val kept: *Kept = stream.kept_first;
+    stream.kept_length = stream.kept_length - (kept.end - kept.start);
+    stream.kept_first  = kept.next;
+    if (stream.kept_first == nil) { stream.kept_last = nil; }
+    release_chunk(engine, kept.chunk, engine.configured.data_lane);
+}
+
+fun release_all_kept(engine: *Engine, stream: *Stream) {
+    for (stream.kept_first != nil) { release_kept(engine, stream); }
+}
+
+# a buffer with room at the end of a stream's kept data, for `length` bytes
+# still to be kept, or nil when the account has none
+fun kept_room(engine: *Engine, stream: *Stream, length: usize) *Kept {
+    val last: *Kept = stream.kept_last;
+    if (last != nil && last.end < last.capacity) { ret last; }
+    var bytes: usize = KEPT_LARGE;
+    if (last == nil && length <= KEPT_SMALL - $size_of(Kept)) { bytes = KEPT_SMALL; }
+    val got: buffers.Acquired = buffers.source_acquire(engine.source, engine.account,
+        buffer_request(bytes, $align_of(Kept), engine.configured.data_lane), false);
+    if (!granted(got)) { ret nil; }
+    val kept: *Kept = got.chunk.data::*Kept;
+    @kept = Kept{chunk: got.chunk, next: nil, capacity: bytes - $size_of(Kept), start: 0, end: 0};
+    if (last == nil) { stream.kept_first = kept; }
+    or               { last.next = kept; }
+    stream.kept_last = kept;
+    ret kept;
 }
 
 fun index_bytes(capacity: usize) usize {
@@ -1619,6 +1675,7 @@ fun release_all(engine: *Engine) {
     var i: usize = 0;
     for (i < engine.stream_capacity) {
         release_stream_memory(engine, slot_stream(engine, i));
+        release_all_kept(engine, slot_stream(engine, i));
         i = i + 1;
     }
     settle_payload(engine);
@@ -1730,6 +1787,9 @@ pub fun release_stream(engine: *Engine, id: u32, generation: u64, now: time.Inst
         && stream.exchange.state != exchange.FAILED_STATE)) { ret false; }
     if (engine.active_streams != 0) { engine.active_streams = engine.active_streams - 1; }
     val owed: u32 = stream.owed_reset;
+    # what nobody read is still owed to the connection's window
+    engine.consumed_pending = engine.consumed_pending + stream.kept_length::u32;
+    release_all_kept(engine, stream);
     # a rebuild triggered by the removal must not see this stream as live
     reset_stream(stream);
     release_stream_memory(engine, stream);
@@ -2894,23 +2954,108 @@ pub fun process(engine: *Engine, now: time.Instant) Event {
     ret event(engine, EVENT_NONE);
 }
 
-pub fun consume_data(engine: *Engine, id: u32, count: usize) bool {
-    if (engine == nil || !engine.initialized || !engine.held
-        || engine.held_kind != EVENT_DATA || engine.held_stream != id
-        || count == 0 || count > engine.held_length) { ret false; }
-    val stream: *Stream = stream_for(engine, id);
-    if (stream == nil || !account_consumed(engine, stream, count)) { ret false; }
+# whether the held event is DATA of stream `id`
+fun holds_data(engine: *Engine, id: u32) bool {
+    ret engine != nil && engine.initialized && engine.held
+        && engine.held_kind == EVENT_DATA && engine.held_stream == id;
+}
+
+# drops `count` bytes from the front of the held DATA event, and the event with
+# its last one
+fun advance_held(engine: *Engine, count: usize) {
     engine.held_data   = (?engine.held_data[count]);
     engine.held_length = engine.held_length - count;
-    if (engine.held_length == 0) {
-        engine.held            = false;
-        engine.held_kind       = EVENT_NONE;
-        engine.held_stream     = 0;
-        engine.held_headers    = empty_headers();
-        engine.held_data       = nil;
-        engine.held_end_stream = false;
-        settle_payload(engine);
+    if (engine.held_length != 0) { ret; }
+    engine.held            = false;
+    engine.held_kind       = EVENT_NONE;
+    engine.held_stream     = 0;
+    engine.held_headers    = empty_headers();
+    engine.held_data       = nil;
+    engine.held_end_stream = false;
+    settle_payload(engine);
+}
+
+# takes `count` bytes of the held DATA event as read. refused while the stream
+# has kept data, which came before them
+pub fun consume_data(engine: *Engine, id: u32, count: usize) bool {
+    if (!holds_data(engine, id) || count == 0 || count > engine.held_length) { ret false; }
+    val stream: *Stream = stream_for(engine, id);
+    if (stream == nil || stream.kept_length != 0
+        || !account_consumed(engine, stream, count)) { ret false; }
+    advance_held(engine, count);
+    ret true;
+}
+
+# moves the held DATA event into a buffer of its stream, so the engine reads on
+# for the others. the bytes stay charged to both windows until they are read
+# ---
+# id:  the held event's stream
+# ret: whether nothing is held any more. false when the account's `data_lane` has
+#      no room, and what did not fit stays held
+pub fun keep_data(engine: *Engine, id: u32) bool {
+    if (!holds_data(engine, id)) { ret false; }
+    val stream: *Stream = stream_for(engine, id);
+    if (stream == nil) { ret false; }
+    for (engine.held) {
+        val kept: *Kept = kept_room(engine, stream, engine.held_length);
+        if (kept == nil) { ret false; }
+        var count: usize = kept.capacity - kept.end;
+        if (count > engine.held_length) { count = engine.held_length; }
+        memory.raw_copy(?kept_bytes(kept)[kept.end], engine.held_data, count);
+        kept.end           = kept.end + count;
+        stream.kept_length = stream.kept_length + count;
+        advance_held(engine, count);
     }
+    ret true;
+}
+
+# the bytes a stream has received that the host has not read, kept and held
+pub fun arrived_data(engine: *Engine, id: u32) usize {
+    if (engine == nil || !engine.initialized) { ret 0; }
+    val stream: *Stream = stream_for(engine, id);
+    if (stream == nil)          { ret 0; }
+    if (holds_data(engine, id)) { ret stream.kept_length + engine.held_length; }
+    ret stream.kept_length;
+}
+
+# copies out the oldest bytes a stream has received, and takes them as read
+# ---
+# output:   where they go
+# capacity: the room there
+# ret:      how many were copied, zero when none have arrived
+pub fun read_data(engine: *Engine, id: u32, output: *u8, capacity: usize) usize {
+    if (engine == nil || !engine.initialized || output == nil) { ret 0; }
+    val stream: *Stream = stream_for(engine, id);
+    if (stream == nil) { ret 0; }
+    var total: usize = 0;
+    for (total < capacity && stream.kept_first != nil) {
+        val kept:  *Kept = stream.kept_first;
+        var count: usize = kept.end - kept.start;
+        if (count > capacity - total)                 { count = capacity - total; }
+        if (!account_consumed(engine, stream, count)) { ret total; }
+        memory.raw_copy(?output[total], ?kept_bytes(kept)[kept.start], count);
+        kept.start         = kept.start + count;
+        stream.kept_length = stream.kept_length - count;
+        total              = total + count;
+        if (kept.start == kept.end) { release_kept(engine, stream); }
+    }
+    if (total == capacity || !holds_data(engine, id)) { ret total; }
+    var count: usize = engine.held_length;
+    if (count > capacity - total) { count = capacity - total; }
+    val from: *u8 = engine.held_data;
+    if (!account_consumed(engine, stream, count)) { ret total; }
+    memory.raw_copy(?output[total], from, count);
+    advance_held(engine, count);
+    ret total + count;
+}
+
+# drops every byte a stream has received, and takes them as read
+pub fun skip_data(engine: *Engine, id: u32) bool {
+    if (engine == nil || !engine.initialized) { ret false; }
+    val stream: *Stream = stream_for(engine, id);
+    if (stream == nil || !account_consumed(engine, stream, arrived_data(engine, id))) { ret false; }
+    release_all_kept(engine, stream);
+    if (holds_data(engine, id)) { advance_held(engine, engine.held_length); }
     ret true;
 }
 
@@ -5551,6 +5696,82 @@ test deadline__request_just_inside_wait_takes_over {
     val expired: Event = tick(?fixture.engine, due);
     if (expired.kind != EVENT_STREAM_RESET || expired.stream_id != 1
         || fixture.engine.state == FAILED) { ret 5; }
+    ret 0;
+}
+
+test keep_data__other_streams_read_on {
+    var fixture: Fixture;
+    var first:   ExchangeMemory;
+    var second:  ExchangeMemory;
+    if (!served_handshake(?fixture) || !open_request(?fixture, 1, false, ?first)
+        || !open_request(?fixture, 3, false, ?second)) { ret 1; }
+    val idle:  usize = fixture.account.held;
+    val bytes: [8]u8 = "abcdefgh";
+    var out:   [8]u8;
+
+    # the first stream's body waits while the second's arrives and is read
+    if (receive_frame(?fixture, frame.FRAME_DATA, 0, 1, ?bytes[0], 3).kind != EVENT_DATA
+        || keep_data(?fixture.engine, 3) || !keep_data(?fixture.engine, 1)
+        || fixture.engine.held || arrived_data(?fixture.engine, 1) != 3) { ret 2; }
+    val other: Event = receive_frame(?fixture, frame.FRAME_DATA, 0, 3, ?bytes[0], 2);
+    if (other.kind != EVENT_DATA || other.stream_id != 3
+        || !consume_data(?fixture.engine, 3, 2)) { ret 3; }
+
+    # bytes that came later are read after the kept ones, and not before
+    if (receive_frame(?fixture, frame.FRAME_DATA, 0, 1, ?bytes[3], 3).kind != EVENT_DATA
+        || consume_data(?fixture.engine, 1, 1) || arrived_data(?fixture.engine, 1) != 6
+        || stream_for(?fixture.engine, 1).consumed_pending != 0) { ret 4; }
+    if (read_data(?fixture.engine, 1, ?out[0], 4) != 4 || out[0] != 'a' || out[3] != 'd'
+        || stream_for(?fixture.engine, 1).consumed_pending != 4
+        || arrived_data(?fixture.engine, 1) != 2) { ret 5; }
+    if (read_data(?fixture.engine, 1, ?out[0], 8) != 2 || out[0] != 'e' || out[1] != 'f'
+        || fixture.engine.held || read_data(?fixture.engine, 1, ?out[0], 8) != 0
+        || fixture.account.held != idle) { ret 6; }
+
+    # without room for it the event stays held, whole
+    if (receive_frame(?fixture, frame.FRAME_DATA, 0, 1, ?bytes[0], 1).kind != EVENT_DATA) { ret 7; }
+    val budget: usize = fixture.account.budgets[0];
+    fixture.account.budgets[0] = fixture.account.used[0];
+    if (keep_data(?fixture.engine, 1) || !fixture.engine.held
+        || arrived_data(?fixture.engine, 1) != 1) { ret 8; }
+    fixture.account.budgets[0] = budget;
+    if (!keep_data(?fixture.engine, 1) || !skip_data(?fixture.engine, 1)
+        || arrived_data(?fixture.engine, 1) != 0 || fixture.account.held != idle) { ret 9; }
+    ret 0;
+}
+
+# a body larger than a buffer comes back whole, and one nobody reads gives the
+# connection its window back when the stream goes
+test keep_data__spans_buffers_and_settles_the_window {
+    var fixture: Fixture;
+    var storage: ExchangeMemory;
+    if (!served_handshake(?fixture) || !open_request(?fixture, 1, false, ?storage)) { ret 1; }
+    val idle:   usize   = fixture.account.held;
+    val stream: *Stream = stream_for(?fixture.engine, 1);
+    stream.recv_window         = 65535;
+    fixture.engine.recv_window = 65535;
+    val window: i64   = fixture.engine.recv_window + fixture.engine.consumed_pending::i64;
+    var piece:  [1000]u8;
+    var sent:   usize = 0;
+    for (sent < 20) {
+        memory.raw_fill(?piece[0], sent::u8, 1000);
+        if (receive_frame(?fixture, frame.FRAME_DATA, 0, 1, ?piece[0], 1000).kind != EVENT_DATA
+            || !keep_data(?fixture.engine, 1)) { ret 2; }
+        sent = sent + 1;
+    }
+    if (arrived_data(?fixture.engine, 1) != 20000
+        || stream.kept_first == stream.kept_last) { ret 3; }
+    var out:  [700]u8;
+    var read: usize = 0;
+    for (read < 14000) {
+        if (read_data(?fixture.engine, 1, ?out[0], 700) != 700
+            || out[0] != (read / 1000)::u8 || out[699] != ((read + 699) / 1000)::u8) { ret 4; }
+        read = read + 700;
+    }
+    if (!cancel_stream(?fixture.engine, 1, H2_CANCEL)
+        || !release_stream(?fixture.engine, 1, storage.exchange.generation, fixture.clock)
+        || fixture.engine.recv_window + fixture.engine.consumed_pending::i64 != window
+        || fixture.account.held >= idle) { ret 5; }
     ret 0;
 }
 
