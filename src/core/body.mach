@@ -523,10 +523,12 @@ fun valid_writer_finish(mode: Mode, result: Status) bool {
     ret mode == FINISH && result == COMPLETE;
 }
 
+# every finish takes over a read still open, which its reader has given up. the
+# owner writes nothing to that read's buffer once `f_finish` was called
 fun reader_finish(reader: *Reader, mode: Mode, expected_state: State) Progress {
     if (reader == nil || !reader.valid)   { ret invalid("invalid body reader"); }
     if (terminal(reader.terminal_status)) { ret reader_result(reader); }
-    if (reader.pending_kind != OP_NONE && expected_state != CANCELLING) {
+    if (reader.pending_kind == OP_FINISH && expected_state != CANCELLING) {
         ret invalid("body reader operation requires completion");
     }
     if (reader.state != OPEN && reader.state != expected_state
@@ -910,6 +912,35 @@ test drain__skips_declared_length_check {
     val ended: Progress = read(?short_reader, ?bytes[0], 8);
     if (ended.status != ERROR || short_reader.reuse != REUSE_FORBIDDEN) { ret 4; }
     if (!operation_ok(cancel.dnit(?scope)))                             { ret 5; }
+    ret 0;
+}
+
+#[testing]
+fun test_open_read(context: ptr, output: *u8, capacity: usize,
+    trailers: *field.Fields) Progress {
+    ret pending(43);
+}
+
+# a service may answer while a read of its request's body is still open
+test drain__takes_over_open_read {
+    var scope: cancel.Scope;
+    cancel.make_root(?scope, opt[time.Instant].none{});
+    var fields:  field.Fields = field.init(nil, 0, field.limits(0, 0, 0, 0));
+    var adapter: TestAdapter  = test_adapter(REUSE_ALLOWED, true);
+    var reader:  Reader       = init_reader(?adapter, test_open_read, test_finish,
+        test_complete, test_release, OWNER_ENGINE, 8, true, 100, limits(256, 4, 4),
+        ?fields, ?scope);
+    var bytes: [8]u8;
+    if (read(?reader, ?bytes[0], 8).token != 43 || drain(?reader).token != 41) { ret 1; }
+    # the read is over, and the drain is what completes, once
+    if (complete_reader(?reader, 43).status != INVALID || drain(?reader).status != INVALID
+        || complete_reader(?reader, 41).status != COMPLETE
+        || reader.state != COMPLETE_STATE || adapter.finish_calls != 1) { ret 2; }
+    var refused: TestAdapter = test_adapter(REUSE_ALLOWED, false);
+    reader = init_reader(?refused, test_open_read, test_finish, test_complete,
+        test_release, OWNER_ENGINE, 9, true, 100, limits(256, 4, 4), ?fields, ?scope);
+    if (read(?reader, ?bytes[0], 8).token != 43 || reject(?reader).status != REJECTED) { ret 3; }
+    if (!operation_ok(cancel.dnit(?scope)))                                            { ret 4; }
     ret 0;
 }
 
