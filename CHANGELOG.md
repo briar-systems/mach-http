@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.29.3] - 2026-12-24
+
 ### Added
 
 - `h1.connection.offer_file` sends a body straight from its file, where the transport can (#261). A body's provider offers its file with `core.body.lend_file`, and an adapter takes one with the optional `submit_file`. A provider or an adapter without them works as before.
