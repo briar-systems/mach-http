@@ -1335,9 +1335,12 @@ fun mark_closed(engine: *Engine, stream: *Stream) {
 }
 
 fun close_local_side(engine: *Engine, stream: *Stream) {
-    if (stream.state == STREAM_OPEN) { stream.state = STREAM_HALF_CLOSED_LOCAL; }
+    # its last frame has left, which no event reports
+    if (stream.state == STREAM_OPEN) {
+        stream.moved = true;
+        stream.state = STREAM_HALF_CLOSED_LOCAL;
+    }
     or (stream.state == STREAM_HALF_CLOSED_REMOTE) {
-        # its last frame has left, which no event reports
         stream.moved = true;
         mark_closed(engine, stream);
     }
@@ -1784,7 +1787,8 @@ pub fun release_stream(engine: *Engine, id: u32, generation: u64, now: time.Inst
     val stream: *Stream = stream_for(engine, id);
     if (stream == nil || !deadline.valid_now(now)
         || stream.generation != generation || stream.state != STREAM_CLOSED
-        || engine.held_stream == id || stream.retry_pending
+        || (engine.held_stream == id && engine.held_kind != EVENT_DATA)
+        || stream.retry_pending
         || (stream.exchange != nil && stream.exchange.state != exchange.COMPLETE_STATE
         && stream.exchange.state != exchange.CANCELLED_STATE
         && stream.exchange.state != exchange.TIMED_OUT_STATE
@@ -1793,8 +1797,9 @@ pub fun release_stream(engine: *Engine, id: u32, generation: u64, now: time.Inst
     val owes: bool = stream.owes_reset;
     val owed: u32  = stream.owed_reset;
     # what nobody read is still owed to the connection's window
-    engine.consumed_pending = engine.consumed_pending + stream.kept_length::u32;
+    engine.consumed_pending = engine.consumed_pending + arrived_data(engine, id)::u32;
     release_all_kept(engine, stream);
+    if (holds_data(engine, id)) { advance_held(engine, engine.held_length); }
     # a rebuild triggered by the removal must not see this stream as live
     reset_stream(stream);
     release_stream_memory(engine, stream);
@@ -5819,6 +5824,7 @@ test keep_data__spans_buffers_and_settles_the_window {
             || out[0] != (read / 1000)::u8 || out[699] != ((read + 699) / 1000)::u8) { ret 4; }
         read = read + 700;
     }
+    if (receive_frame(?fixture, frame.FRAME_DATA, 0, 1, ?piece[0], 1000).kind != EVENT_DATA) { ret 6; }
     if (!cancel_stream(?fixture.engine, 1, H2_CANCEL)
         || !release_stream(?fixture.engine, 1, storage.exchange.generation, fixture.clock)
         || fixture.engine.recv_window + fixture.engine.consumed_pending::i64 != window
