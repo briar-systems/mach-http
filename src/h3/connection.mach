@@ -3504,6 +3504,42 @@ pub fun cancel_stream[T](engine: *Engine[T], id: u64, code: u64) bool {
     ret result.kind == EVENT_STREAM_ERROR;
 }
 
+# asks the peer to send no more of a request stream, with `code`, and leaves the
+# send side as it is. a server that answered without the whole request says
+# H3_NO_ERROR once its response is complete (rfc 9114 section 4.1). what came and
+# was not consumed is dropped, a held EVENT_DATA with it, and no event of the
+# receive side follows, the end included. false when the peer's side has ended
+# already, or before the host released the message's head
+pub fun stop_receiving[T](engine: *Engine[T], id: u64, code: u64) bool {
+    val stream: *Stream = stream_for[T](engine, id);
+    if (stream == nil || stream.kind != STREAM_REQUEST || !stream_readable(stream)
+        || code > MAX_STREAM_ID || !stream.final_headers_received || stream.qpack_blocked
+        || (stream.held && stream.held_kind != EVENT_DATA)) { ret false; }
+    # the transport takes back the credit of all it delivered on the stream
+    val stopped: TransportOperation = engine.transport.cancel_receive(
+        engine.transport.context, stream.transport_stream, code);
+    if (stopped.status != TRANSPORT_OK) {
+        transport_failure[T](engine, stopped);
+        ret false;
+    }
+    if (stream.held) {
+        stream.held        = false;
+        stream.held_kind   = EVENT_NONE;
+        stream.held_data   = nil;
+        stream.held_length = 0;
+        frame.release(?stream.parser);
+    }
+    stream.uncredited          = 0;
+    stream.input_offset        = stream.input_length;
+    stream.input_fin           = true;
+    stream.frame_started       = false;
+    stream.remote_end_reported = true;
+    close_remote_side[T](engine, stream);
+    note_moved[T](engine, stream);
+    wake_stream[T](engine, stream);
+    ret true;
+}
+
 # the fallback for exchange scopes cancelled without `cancel_stream`. it walks
 # only the exchange-bound request streams, so it is not called per event.
 pub fun tick[T](engine: *Engine[T]) Event {
@@ -5121,6 +5157,52 @@ test place_unidirectional__full_table_waits_for_settling {
     settled.stop_acked  = true;
     if (drive(?fixture, EVENT_ERROR, 8).kind != EVENT_NONE || fixture.engine.accept_parked
         || stream_for[TestTransport](?fixture.engine, 6) == nil) { ret 6; }
+    ret 0;
+}
+
+# a server that answered early stops the rest of the request and still sends the
+# whole response, and the stream ends without a reset or an event
+test stop_receiving__leaves_response {
+    var fixture: Fixture;
+    if (!make_fixture(?fixture, SERVER, test_config())
+        || server_handshake(?fixture).kind != EVENT_SETTINGS) { ret 1; }
+    var bytes:  [32]u8;
+    var length: usize = static_request(?bytes[0], 32);
+    bytes[length]     = frame.FRAME_DATA::u8;
+    bytes[length + 1] = 9;
+    bytes[length + 2] = 'a';
+    bytes[length + 3] = 'b';
+    length            = length + 4;
+    val wire: *TestWire = peer_stream(?fixture, 0, ?bytes[0], length, false);
+    if (wire == nil) { ret 2; }
+    val request: Event = drive(?fixture, EVENT_REQUEST_HEADERS, 32);
+    # the head is the host's until it is released
+    var storage: ExchangeMemory;
+    if (stop_receiving[TestTransport](?fixture.engine, 0, H3_NO_ERROR)
+        || !make_exchange(?storage, request.generation, 0)
+        || !bind_exchange[TestTransport](?fixture.engine, 0, ?storage.exchange)
+        || !release_event[TestTransport](?fixture.engine, 0, request.generation)
+        || drive(?fixture, EVENT_DATA, 32).data_length != 2
+        || !stop_receiving[TestTransport](?fixture.engine, 0, H3_NO_ERROR)) { ret 3; }
+    if (!wire.receive_cancelled || wire.application_error != H3_NO_ERROR
+        || wire.send_cancelled
+        || consume_data[TestTransport](?fixture.engine, 0, 2)
+        || stop_receiving[TestTransport](?fixture.engine, 0, H3_NO_ERROR)) { ret 4; }
+    if (process[TestTransport](?fixture.engine).kind != EVENT_NONE) { ret 5; }
+    var response: [1]field.Field;
+    response[0] = field.Field{name: view.view(":status", 7),
+        value: view.view("405", 3), sensitive: false};
+    if (send_headers[TestTransport](?fixture.engine, 0, ?response[0], 1, true,
+        false).status == OFFER_ERROR) { ret 6; }
+    var turn: usize = 0;
+    for (turn < 8) {
+        if (process[TestTransport](?fixture.engine).kind != EVENT_NONE) { ret 7; }
+        turn = turn + 1;
+    }
+    val stream: *Stream = stream_for[TestTransport](?fixture.engine, 0);
+    if (!wire.finished || wire.send_cancelled || stream == nil
+        || stream.state != STREAM_CLOSED || stream.reset_code != H3_NO_ERROR
+        || fixture.engine.state != OPEN) { ret 8; }
     ret 0;
 }
 
