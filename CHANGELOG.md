@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- `h2.connection.Config.batch_bytes` is what the HTTP/2 write buffer grows to for a stream that sends full frames (#258). It is 0 by default, which keeps the buffer at `write_bytes`. An account with no room for it goes on in the smaller buffer.
+
+### Changed
+
+- The HTTP/2 engine sends as many frames as fit in one write, from any streams (#258). It sent one. `offer_data` is taken while output is staged and there is room, so a host that offers until it is blocked and then calls `submit_write` sends a whole response at once.
+- The header encoder's buffers go back once the block is staged. They were held until it was written.
+
 ## [0.29.1] - 2026-12-24
 
 ### Fixed
