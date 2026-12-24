@@ -510,10 +510,12 @@ fun status_valid(status: Status) bool {
     ret status >= IO_COMPLETE && status <= IO_CLOSED;
 }
 
+# a failed write closes its own side alone. what the peer sent before it closed
+# may still be there to read
 fun settle_kind_locked(transport: *Transport, kind: Kind, status: Status) {
     if (status == IO_ERROR || status == IO_CLOSED) {
-        transport.read_state  = ENDPOINT_CLOSED;
         transport.write_state = ENDPOINT_CLOSED;
+        if (kind != WRITE) { transport.read_state = ENDPOINT_CLOSED; }
     }
     if (kind == READ || kind == READABLE) {
         transport.read_pending = false;
@@ -521,7 +523,6 @@ fun settle_kind_locked(transport: *Transport, kind: Kind, status: Status) {
     }
     or (kind == WRITE) {
         transport.write_pending = false;
-        if (status == IO_CLOSED) { transport.write_state = ENDPOINT_CLOSED; }
     }
     or (kind == SHUTDOWN_WRITE) {
         transport.shutdown_pending = false;

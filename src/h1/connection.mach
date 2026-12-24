@@ -1020,6 +1020,35 @@ pub fun submit_read(engine: *Engine) bool {
     ret submitted == SUBMITTED;
 }
 
+# a server may refuse a request it has not read to the end, answer and close
+# (rfc 9112 section 9.5). the client's next write then fails with the answer
+# already here or on its way, so a client gives up its output alone and reads on.
+# the connection serves nothing after the responses still owed. false when none
+# is owed and the failure is the connection's
+fun lose_output(engine: *Engine) bool {
+    if (engine.role != CLIENT || current_inbound(engine) == NO_SLOT) { ret false; }
+    engine.write_length   = 0;
+    engine.write_offset   = 0;
+    engine.write_terminal = false;
+    engine.write_slot     = NO_SLOT;
+    engine.write_kind     = OUT_NONE;
+    release_write(engine);
+    var offset: usize = 0;
+    for (offset < engine.count) {
+        val slot: *Slot = ?engine.slots[(engine.head + offset) % engine.capacity];
+        slot.serializer_active     = false;
+        slot.outbound_complete     = true;
+        slot.close_after           = true;
+        slot.tunnel_ready          = false;
+        slot.write_deadline.active = false;
+        offset                     = offset + 1;
+    }
+    engine.state = DRAINING;
+    ret true;
+}
+
+# false when nothing was submitted: there is no output, the write failed and with
+# it the engine, or a client lost its output and still reads its response
 pub fun submit_write(engine: *Engine) bool {
     if (engine == nil || !engine.initialized || engine.write_pending
         || engine.write_length == 0 || engine.write_offset >= engine.write_length
@@ -1028,7 +1057,7 @@ pub fun submit_write(engine: *Engine) bool {
         engine.transport, engine.scope, ?engine.write_buffer[engine.write_offset],
         engine.write_length - engine.write_offset, engine.slots[engine.write_slot].sequence::usize);
     if ((sel submitted.err)) {
-        fail(engine, ERROR_TRANSPORT);
+        if (!lose_output(engine)) { fail(engine, ERROR_TRANSPORT); }
         ret false;
     }
     engine.write_token   = submitted.ok;
@@ -1152,6 +1181,7 @@ pub fun complete_io(engine: *Engine, completion: *transport.Completion,
         }
         if (completion.status == transport.IO_TIMED_OUT) { ret fail(engine, ERROR_WRITE_TIMEOUT); }
         if (completion.status == transport.IO_CANCELLED) { ret fail(engine, ERROR_CANCELLED); }
+        if (lose_output(engine))                         { ret empty_event(engine, EVENT_NONE); }
         ret fail(engine, ERROR_TRANSPORT);
     }
     if (completion.kind == transport.SHUTDOWN_WRITE) {
@@ -2101,6 +2131,54 @@ test client__informationals_and_close_delimited_eof {
         || !consume_body(?fixture.engine, second_slot, 10)) { ret 8; }
     if (process(?fixture.engine, now).kind != EVENT_RESPONSE_COMPLETE
         || fixture.engine.state != DRAINING) { ret 9; }
+    ret 0;
+}
+
+#[testing]
+fun start_upload(fixture: *Fixture, now: time.Instant) usize {
+    var items:  [2]field.Field;
+    var fields: field.Fields = field.init(?items[0], 2, field.limits(2, 64, 16, 32));
+    field.append(?fields, field.Field{name: view.view("Host", 4),
+        value: view.view("x", 1), sensitive: false});
+    field.append(?fields, field.Field{name: view.view("Content-Length", 14),
+        value: view.view("9", 1), sensitive: false});
+    val slot: usize = enqueue_request(?fixture.engine, message.version_h1(1, 1),
+        method.from_kind(method.POST), target.origin(view.view("/", 1),
+        view.view("/", 1), view.view(nil, 0)), ?fields, nil, now);
+    if (slot == NO_SLOT || !flush_offer(fixture, slot, "part", 4, false, now, false)
+        || offer(?fixture.engine, slot, "more", 4, false).status != OFFER_OUTPUT
+        || !submit_write(?fixture.engine)) { ret NO_SLOT; }
+    ret slot;
+}
+
+# a refusal that came with the server's close is read after the write that
+# finds the connection closed
+test client__failed_write_leaves_response_readable {
+    var fixture: Fixture;
+    val now:     time.Instant = test_now(100);
+    if (!make_fixture(?fixture, CLIENT, 2)) { ret 1; }
+    val slot: usize = start_upload(?fixture, now);
+    if (slot == NO_SLOT) { ret 2; }
+    var broken: transport.Completion = transport.completed(fixture.io.write_token,
+        transport.WRITE, 0);
+    broken.status = transport.IO_ERROR;
+    if (complete_io(?fixture.engine, ?broken, now).kind != EVENT_NONE
+        || fixture.engine.write_length != 0 || submit_write(?fixture.engine)
+        || offer(?fixture.engine, slot, "more", 4, false).status != OFFER_BLOCKED) { ret 3; }
+    val reply: str = "HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n";
+    if (complete_read(?fixture, reply, false, now).kind != EVENT_RESPONSE_HEADERS
+        || fixture.slots[slot].parser.parsed.status != status.CONTENT_TOO_LARGE
+        || process(?fixture.engine, now).kind != EVENT_RESPONSE_COMPLETE) { ret 4; }
+    # nothing more is sent on it
+    if (!fixture.slots[slot].close_after || !release(?fixture.engine, slot, now)
+        || fixture.engine.state != DRAINING) { ret 5; }
+    # without a response the connection failed after all
+    var silent: Fixture;
+    if (!make_fixture(?silent, CLIENT, 2) || start_upload(?silent, now) == NO_SLOT) { ret 6; }
+    broken        = transport.completed(silent.io.write_token, transport.WRITE, 0);
+    broken.status = transport.IO_ERROR;
+    if (complete_io(?silent.engine, ?broken, now).kind != EVENT_NONE
+        || complete_read(?silent, "", true, now).kind != EVENT_ERROR) { ret 7; }
     ret 0;
 }
 

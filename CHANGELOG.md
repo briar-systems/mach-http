@@ -16,6 +16,7 @@
 
 ### Fixed
 
+- An HTTP/1 client whose write fails goes on reading, and fails only when no response comes (#247). A server that refuses an upload, answers and closes used to have its answer lost.
 - Any number of HTTP/2 streams can be refused, cancelled or time out at once (#244). Their resets shared the control queue, so more than it held failed the connection with ENHANCE_YOUR_CALM. Each now waits in its stream's record.
 - DATA on a refused or unknown HTTP/2 stream is credited back to the connection's window (#244). It used to shrink the window for the rest of the connection.
 
