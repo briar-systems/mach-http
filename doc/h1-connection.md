@@ -82,6 +82,10 @@ Server slots are allocated in wire order. Parsed message views remain stable unt
 their slot is released or abandoned. A body event borrows the current input until
 `consume_body`, a disposition change, or teardown abandonment.
 
+`BODY_DRAIN` reads and drops a request's body, up to `max_drain_bytes`. Past that the
+engine gives the body up as for `BODY_REJECT`: it reports `EVENT_REQUEST_COMPLETE`, or
+completes the slot at once when it held the bytes, and closes after the response.
+
 ## Normal release
 
 `release` is the normal completion path. It succeeds only after both inbound and

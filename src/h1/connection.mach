@@ -120,6 +120,7 @@ pub val OFFER_ERROR:   OfferStatus = 5;
 
 # every buffer is borrowed from the connection's std.memory.buffers account
 # ---
+# max_drain_bytes:    how much of an unread request body is read to keep the connection
 # max_linger_bytes:   how much input a closing server discards before it closes
 # linger_timeout_ns:  how long a closing server discards input, zero for no linger
 # read_bytes:         the read buffer, held from readability until its input is consumed
@@ -1456,7 +1457,8 @@ pub fun process(engine: *Engine, now: time.Instant) Event {
         if (result.status == parser.PARSE_BODY) {
             if (slot.disposition == BODY_DRAIN) {
                 if (result.body_length::u64 > engine.configured.max_drain_bytes - slot.drained) {
-                    ret fail(engine, ERROR_LIMIT);
+                    abandon_inbound(engine, slot);
+                    ret slot_event(engine, EVENT_REQUEST_COMPLETE, index);
                 }
                 slot.drained = slot.drained + result.body_length::u64;
                 cnt;
@@ -1489,6 +1491,31 @@ pub fun consume_body(engine: *Engine, index: usize, count: usize) bool {
     ret true;
 }
 
+# read no more of a request's body. where the next request starts is then
+# unknown, so the connection closes once the response has left
+fun abandon_inbound(engine: *Engine, slot: *Slot) {
+    engine.held_body            = nil;
+    engine.held_length          = 0;
+    engine.held_final           = false;
+    engine.held_slot            = NO_SLOT;
+    slot.inbound_abandoned      = true;
+    slot.inbound_complete       = true;
+    slot.close_after            = true;
+    slot.header_deadline.active = false;
+    engine.receiving            = NO_SLOT;
+    engine.state                = DRAINING;
+}
+
+# decide what happens to a request body
+#
+# a body that is drained is read and dropped, up to `max_drain_bytes`. past that
+# it is given up as a rejected one is: the engine reads no more of it, reports the
+# request complete, and closes once the response has left
+# ---
+# engine:      a server's engine
+# index:       the request's slot
+# disposition: what to do with the body
+# ret:         false once the body has ended, or for a slot with no request
 pub fun set_disposition(engine: *Engine, index: usize, disposition: Disposition) bool {
     if (!slot_live(engine, index) || engine.role != SERVER
         || disposition < BODY_DELIVER || disposition > BODY_CLOSE
@@ -1497,8 +1524,8 @@ pub fun set_disposition(engine: *Engine, index: usize, disposition: Disposition)
     slot.disposition = disposition;
     if (disposition == BODY_DRAIN && engine.held_slot == index) {
         if (engine.held_length::u64 > engine.configured.max_drain_bytes - slot.drained) {
-            fail(engine, ERROR_LIMIT);
-            ret false;
+            abandon_inbound(engine, slot);
+            ret true;
         }
         slot.drained       = slot.drained + engine.held_length::u64;
         engine.held_body   = nil;
@@ -1506,18 +1533,7 @@ pub fun set_disposition(engine: *Engine, index: usize, disposition: Disposition)
         engine.held_final  = false;
         engine.held_slot   = NO_SLOT;
     }
-    if (disposition == BODY_REJECT) {
-        engine.held_body            = nil;
-        engine.held_length          = 0;
-        engine.held_final           = false;
-        engine.held_slot            = NO_SLOT;
-        slot.inbound_abandoned      = true;
-        slot.inbound_complete       = true;
-        slot.close_after            = true;
-        slot.header_deadline.active = false;
-        engine.receiving            = NO_SLOT;
-        engine.state                = DRAINING;
-    }
+    if (disposition == BODY_REJECT) { abandon_inbound(engine, slot); }
     if (disposition == BODY_CLOSE) {
         fail(engine, ERROR_PROTOCOL);
     }
@@ -2200,6 +2216,43 @@ test server__body_backpressure_supports_consume_drain_and_reject {
     var closed: transport.Completion = transport.completed(
         fixture.io.close_token, transport.CLOSE, 0);
     if (complete_io(?fixture.engine, ?closed, now).kind != EVENT_CLOSED) { ret 11; }
+    ret 0;
+}
+
+# the response still leaves when more of the body comes than is worth reading
+test drain__past_its_limit_gives_the_body_up {
+    val now:  time.Instant = test_now(100);
+    val wire: str          = "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 200\r\n\r\n";
+    # 65 bytes, one more than the fixture drains
+    val piece: str   = "aaaaaaaaaabbbbbbbbbbccccccccccddddddddddeeeeeeeeeeffffffffffggggg";
+    var held:  usize = 0;
+    # the body comes after it was given up, and is held when it is
+    for (held < 2) {
+        var fixture: Fixture;
+        if (!make_fixture(?fixture, SERVER, 1)) { ret 1; }
+        val headers: Event = complete_read(?fixture, wire, false, now);
+        if (headers.kind != EVENT_REQUEST_HEADERS) { ret 2; }
+        if (held == 0) {
+            if (!set_disposition(?fixture.engine, headers.slot, BODY_DRAIN)
+                || process(?fixture.engine, now).kind != EVENT_NEED_READ
+                || complete_read(?fixture, piece, false, now).kind != EVENT_REQUEST_COMPLETE) { ret 3; }
+        }
+        or {
+            if (process(?fixture.engine, now).kind != EVENT_NEED_READ
+                || complete_read(?fixture, piece, false, now).kind != EVENT_REQUEST_BODY
+                || !set_disposition(?fixture.engine, headers.slot, BODY_DRAIN)
+                || fixture.engine.held_length != 0) { ret 4; }
+        }
+        val slot: *Slot = ?fixture.slots[headers.slot];
+        if (fixture.engine.state != DRAINING || !slot.inbound_abandoned
+            || !slot.inbound_complete || !slot.close_after) { ret 5; }
+        var no_fields: field.Fields = field.init(nil, 0, field.limits(0, 0, 0, 0));
+        if (!prepare_response(?fixture.engine, headers.slot, status.NO_CONTENT,
+            view.view("No Content", 10), ?no_fields, nil, now)
+            || !flush_offer(?fixture, headers.slot, nil, 0, true, now, false)
+            || !progress_close(?fixture.engine) || fixture.io.shutdown_calls != 1) { ret 6; }
+        held = held + 1;
+    }
     ret 0;
 }
 

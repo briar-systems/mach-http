@@ -220,6 +220,10 @@ request and target bounds. Request and response bodies separately bound total by
 DATA frame bytes, and DATA frame count in each direction. A rejected offer does not
 advance any byte or frame counter.
 
+A server engine does not bound how long a request's body is: `max_bytes` belongs to
+the body reader the host makes, which can then answer 413. A client engine ends a
+stream whose response is longer than `response_body.max_bytes`.
+
 The local SETTINGS values are bound to the inbound QPACK limits. Peer SETTINGS bind
 the outbound encoder after the control stream validates them. Peer allowances larger
 than local storage are safely used at the local configured ceiling. Peer field-size

@@ -1833,6 +1833,13 @@ fun request_target_within[T](engine: *Engine[T], block: HeaderBlock) bool {
         && query_length <= configured.max_query_bytes;
 }
 
+# whether a body may be as long as `length`, declared or received so far. a
+# server's host bounds a request with its reader, and can then answer 413. a
+# client has nobody to answer, so the engine ends the stream itself
+fun inbound_length_within[T](engine: *Engine[T], length: u64) bool {
+    ret engine.role == SERVER || length <= engine.configured.messages.response_body.max_bytes;
+}
+
 fun inbound_body_limits[T](engine: *Engine[T]) body.Limits {
     if (engine.role == SERVER) { ret engine.configured.messages.request_body; }
     ret engine.configured.messages.response_body;
@@ -2627,12 +2634,11 @@ fun finish_headers[T](engine: *Engine[T], stream: *Stream,
         engine.configured.inbound_qpack.max_field_section_bytes, true, ?block)) {
         ret stream_failure[T](engine, stream, H3_MESSAGE_ERROR);
     }
-    val inbound_limits: body.Limits = inbound_body_limits[T](engine);
     if (!header_fields_within[T](engine, block, kind, false)
         || (kind == HEADER_REQUEST && !request_target_within[T](engine, block))
         || ((kind == HEADER_REQUEST || kind == HEADER_RESPONSE)
         && block.has_content_length
-        && block.content_length > inbound_limits.max_bytes)
+        && !inbound_length_within[T](engine, block.content_length))
         || (kind == HEADER_INFORMATIONAL && stream.inbound_informational
         >= engine.configured.messages.max_informational)) {
         ret stream_failure[T](engine, stream, H3_EXCESSIVE_LOAD);
@@ -2826,12 +2832,11 @@ fun process_request_frame[T](engine: *Engine[T], stream: *Stream) Event {
             ret base_event[T](engine, EVENT_NONE);
         }
         if (parsed.header.typ == frame.FRAME_DATA) {
-            val limits: body.Limits = inbound_body_limits[T](engine);
             if (!stream.final_headers_received || stream.trailers_received
                 || (stream.inbound_body_forbidden && parsed.data_length != 0)
-                || parsed.data_length::u64 > limits.max_bytes
-                || stream.inbound_body_bytes
-                > limits.max_bytes - parsed.data_length::u64) {
+                || stream.inbound_body_bytes > (-1)::u64 - parsed.data_length::u64
+                || !inbound_length_within[T](engine,
+                stream.inbound_body_bytes + parsed.data_length::u64)) {
                 frame.release(?stream.parser);
                 ret stream_failure[T](engine, stream, H3_MESSAGE_ERROR);
             }
@@ -4832,6 +4837,65 @@ test limits__informational_count_both_directions {
         ?information[0], 1, false, false);
     if (outbound_excess.status != OFFER_ERROR
         || outbound_excess.error != ERROR_LIMIT) { ret 10; }
+    ret 0;
+}
+
+# a request or a response that declares a body of three bytes, and that body
+#[testing]
+fun three_byte_message(output: *u8, capacity: usize, response: bool) usize {
+    var block:  [12]u8;
+    var length: usize = 2;
+    if (response) {
+        block[2] = 0xd9;
+        length   = 3;
+    }
+    or {
+        block[2] = 0xd4;
+        block[3] = 0xd7;
+        block[4] = 0xc1;
+        block[5] = 0x50;
+        block[6] = 1;
+        block[7] = 'x';
+        length   = 8;
+    }
+    # content-length by its static name
+    block[length]     = 0x54;
+    block[length + 1] = 1;
+    block[length + 2] = '3';
+    val head:    usize = append_frame(output, capacity, frame.FRAME_HEADERS, ?block[0], length + 3);
+    var payload: [3]u8;
+    ret head + append_frame(?output[head], capacity - head, frame.FRAME_DATA, ?payload[0], 3);
+}
+
+test limits__body_bytes_bound_a_response_and_not_a_request {
+    var configured: Config = test_config();
+    configured.messages.request_body.max_bytes  = 2;
+    configured.messages.response_body.max_bytes = 2;
+    var bytes: [32]u8;
+
+    var server: Fixture;
+    if (!make_fixture(?server, SERVER, configured)
+        || server_handshake(?server).kind != EVENT_SETTINGS) { ret 1; }
+    if (peer_stream(?server, 0, ?bytes[0], three_byte_message(?bytes[0], 32, false), false) == nil) { ret 2; }
+    # the host is told, so that it can answer
+    val request: Event = drive(?server, EVENT_REQUEST_HEADERS, 32);
+    if (request.kind != EVENT_REQUEST_HEADERS || request.headers.content_length != 3) { ret 3; }
+    var storage: ExchangeMemory;
+    if (!make_exchange(?storage, request.generation, 0)
+        || !bind_exchange[TestTransport](?server.engine, 0, ?storage.exchange)
+        || !release_event[TestTransport](?server.engine, 0, request.generation)
+        || drive(?server, EVENT_DATA, 32).data_length != 3) { ret 4; }
+
+    var client: Fixture;
+    if (!make_fixture(?client, CLIENT, configured)
+        || client_handshake(?client).kind != EVENT_SETTINGS) { ret 5; }
+    val id:     u64     = open_request[TestTransport](?client.engine, nil);
+    val stream: *Stream = stream_for[TestTransport](?client.engine, id);
+    if (stream == nil) { ret 6; }
+    wire_feed(?client.io, test_wire(?client.io, stream.transport_stream), ?bytes[0],
+        three_byte_message(?bytes[0], 32, true), false);
+    if (drive(?client, EVENT_STREAM_ERROR, 32).code != H3_EXCESSIVE_LOAD
+        || client.io.close_calls != 0) { ret 7; }
     ret 0;
 }
 

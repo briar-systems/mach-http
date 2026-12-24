@@ -92,7 +92,8 @@ The request is valid for the exchange's generation. Its fields, target and trail
 borrow the connection's parser storage, and its body reader pulls bytes the engine
 holds, so reading the body is what lets the connection read more of it. A body the
 handler leaves unread is drained, up to `connection.max_drain_bytes`, once the
-response is written.
+response is written. A longer one is read no further, and the connection closes after
+the response.
 
 ## Wakes
 
