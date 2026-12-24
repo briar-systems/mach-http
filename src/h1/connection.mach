@@ -15,6 +15,7 @@ use std.chrono.time;
 use io_error: std.io.error;
 use std.io.lifecycle;
 use io_runtime: std.io.runtime;
+use std.io.stream;
 use std.memory;
 use std.memory.buffers;
 use std.sync.cancel;
@@ -247,6 +248,9 @@ pub rec Engine {
     write_slot:         usize;
     write_kind:         OutKind;
     write_token:        transport.Token;
+    write_file:         body.FileRange;
+    write_reader:       *body.Reader;
+    files_refused:      bool;
     held_body:          *u8;
     held_length:        usize;
     held_final:         bool;
@@ -711,6 +715,9 @@ fun submit_abort(engine: *Engine) {
 fun fail(engine: *Engine, error: Error) Event {
     engine.error = error;
     engine.state = FAILED;
+    # a file staged and never submitted goes back now. one on its way goes back
+    # when its write settles
+    if (engine.write_reader != nil && !engine.write_pending) { settle_file(engine, 0); }
     if (error >= ERROR_HEADER_TIMEOUT && error <= ERROR_TOTAL_TIMEOUT) {
         cancel.timeout(engine.scope);
     }
@@ -940,11 +947,16 @@ pub fun prepare_response(engine: *Engine, index: usize, code: status.Status,
     ret true;
 }
 
+# whether the slot's response is the one being written and nothing is staged
+fun output_open(engine: *Engine, index: usize) bool {
+    ret slot_live(engine, index) && current_outbound(engine) == index
+        && engine.slots[index].serializer_active && !engine.write_pending
+        && engine.write_length == 0;
+}
+
 pub fun offer(engine: *Engine, index: usize, body: *u8,
     body_length: usize, body_final: bool) Offer {
-    if (!slot_live(engine, index) || current_outbound(engine) != index
-        || !engine.slots[index].serializer_active || engine.write_pending
-        || engine.write_length != 0 || (body == nil && body_length != 0)) {
+    if (!output_open(engine, index) || (body == nil && body_length != 0)) {
         ret Offer{status: OFFER_BLOCKED, consumed: 0, produced: 0, error: ERROR_STATE};
     }
     if (!acquire_write(engine)) {
@@ -973,6 +985,62 @@ pub fun offer(engine: *Engine, index: usize, body: *u8,
         ret Offer{status: OFFER_DONE, consumed: result.consumed, produced: 0, error: ERROR_NONE};
     }
     ret Offer{status: OFFER_BODY, consumed: result.consumed, produced: 0, error: ERROR_NONE};
+}
+
+# send the next part of a response body from its file
+#
+# the head goes out first, by itself. then each call borrows what the reader lends,
+# up to `most` bytes, for one write that `submit_write` starts and that may send
+# less. the reader is held until the write completes, `file_pending` tells
+# ---
+# engine: the engine
+# index:  the slot whose output is due
+# reader: the body, which has to outlive the write
+# most:   the most bytes to send in one write
+# ret:    OFFER_OUTPUT when there is something to submit. OFFER_BODY when the bytes
+#         have to be read and given to `offer`: the body is not a file or has ended,
+#         the transport does not send files, or the framing is not a plain length
+pub fun offer_file(engine: *Engine, index: usize, reader: *body.Reader, most: usize) Offer {
+    val refused: Offer = Offer{status: OFFER_BODY, consumed: 0, produced: 0, error: ERROR_NONE};
+    if (engine == nil || engine.files_refused || !transport.sends_files(engine.transport)
+        || !body.lends_file(reader)) { ret refused; }
+    if (!output_open(engine, index)) {
+        ret Offer{status: OFFER_BLOCKED, consumed: 0, produced: 0, error: ERROR_STATE};
+    }
+    val slot: *Slot = ?engine.slots[index];
+    if (slot.serializer.plan.mode != framing.FRAME_LENGTH)  { ret refused; }
+    if (slot.serializer.phase == serializer.SERIALIZE_HEAD) { ret offer(engine, index, nil, 0, false); }
+
+    var length: u64 = serializer.body_open(?slot.serializer);
+    if (length > most::u64)                                          { length = most::u64; }
+    if (length == 0 || !body.begin_send(reader, ?engine.write_file)) { ret refused; }
+    if (length > engine.write_file.length)                           { length = engine.write_file.length; }
+    engine.write_reader   = reader;
+    engine.write_length   = length::usize;
+    engine.write_offset   = 0;
+    engine.write_terminal = false;
+    engine.write_slot     = index;
+    engine.write_kind     = slot.out_kind;
+    ret Offer{status: OFFER_OUTPUT, consumed: 0, produced: length::usize, error: ERROR_NONE};
+}
+
+# whether a body's reader is still held for a write from its file. it may not be
+# finished until this is false
+pub fun file_pending(engine: *Engine) bool {
+    ret engine != nil && engine.write_reader != nil;
+}
+
+# give the body its file back once a write from it has settled, however it did
+fun settle_file(engine: *Engine, count: usize) bool {
+    val reader: *body.Reader = engine.write_reader;
+    val index:  usize        = engine.write_slot;
+    engine.write_reader = nil;
+    engine.write_length = 0;
+    engine.write_slot   = NO_SLOT;
+    engine.write_kind   = OUT_NONE;
+    if (body.end_send(reader, count).status != body.DATA) { ret false; }
+    ret count == 0 || !slot_live(engine, index)
+        || serializer.body_sent(?engine.slots[index].serializer, count);
 }
 
 def Submitted: u8;
@@ -1053,11 +1121,20 @@ pub fun submit_write(engine: *Engine) bool {
     if (engine == nil || !engine.initialized || engine.write_pending
         || engine.write_length == 0 || engine.write_offset >= engine.write_length
         || (engine.state != OPEN && engine.state != DRAINING)) { ret false; }
-    val submitted: res[transport.Token, io_error.Error] = transport.write(
-        engine.transport, engine.scope, ?engine.write_buffer[engine.write_offset],
-        engine.write_length - engine.write_offset, engine.slots[engine.write_slot].sequence::usize);
+    val context:   usize = engine.slots[engine.write_slot].sequence::usize;
+    var submitted: res[transport.Token, io_error.Error];
+    if (engine.write_reader != nil) {
+        submitted = transport.write_file(engine.transport, engine.scope, engine.write_file.file,
+            engine.write_file.offset, engine.write_length, context);
+    }
+    or {
+        submitted = transport.write(engine.transport, engine.scope,
+            ?engine.write_buffer[engine.write_offset], engine.write_length - engine.write_offset,
+            context);
+    }
     if ((sel submitted.err)) {
-        if (!lose_output(engine)) { fail(engine, ERROR_TRANSPORT); }
+        if (engine.write_reader != nil) { settle_file(engine, 0); }
+        if (!lose_output(engine))       { fail(engine, ERROR_TRANSPORT); }
         ret false;
     }
     engine.write_token   = submitted.ok;
@@ -1116,7 +1193,12 @@ pub fun complete_io(engine: *Engine, completion: *transport.Completion,
     if (completion.kind == transport.READ || completion.kind == transport.READABLE) {
         engine.read_pending = false;
     }
-    if (completion.kind == transport.WRITE)          { engine.write_pending = false; }
+    val from_file: bool = completion.kind == transport.WRITE && engine.write_reader != nil;
+    var file_kept: bool = true;
+    if (completion.kind == transport.WRITE) {
+        engine.write_pending = false;
+        if (from_file) { file_kept = settle_file(engine, completion.count); }
+    }
     if (completion.kind == transport.SHUTDOWN_WRITE) { engine.shutdown_pending = false; }
     if (engine.state == FAILED || engine.state == CLOSING) {
         if (completion.kind == transport.CLOSE) {
@@ -1163,8 +1245,14 @@ pub fun complete_io(engine: *Engine, completion: *transport.Completion,
         ret fail(engine, ERROR_TRANSPORT);
     }
     if (completion.kind == transport.WRITE) {
+        if (completion.status == transport.IO_UNSUPPORTED) {
+            engine.files_refused = true;
+            ret empty_event(engine, EVENT_NONE);
+        }
         if (completion.status == transport.IO_COMPLETE) {
             if (completion.count == 0) { ret fail(engine, ERROR_NO_PROGRESS); }
+            if (!file_kept)            { ret fail(engine, ERROR_STATE); }
+            if (from_file)             { ret empty_event(engine, EVENT_NONE); }
             engine.write_offset = engine.write_offset + completion.count;
             if (engine.write_offset < engine.write_length) { ret empty_event(engine, EVENT_NONE); }
             val terminal: bool    = engine.write_terminal;
@@ -1614,6 +1702,8 @@ rec TestIO {
     write_buffer:   *u8;
     write_length:   usize;
     write_calls:    usize;
+    file_offset:    u64;
+    file_calls:     usize;
     shutdown_token: transport.Token;
     shutdown_calls: usize;
     close_token:    transport.Token;
@@ -1648,6 +1738,18 @@ fun test_write(context: ptr, token: transport.Token, scope: *cancel.Scope,
     state.write_buffer = buffer;
     state.write_length = length;
     state.write_calls  = state.write_calls + 1;
+    ret res[bool, io_error.Error].ok{true};
+}
+
+#[testing]
+fun test_file(context: ptr, token: transport.Token, scope: *cancel.Scope,
+    file: stream.File, offset: u64, length: usize) res[bool, io_error.Error] {
+    val state: *TestIO = context::*TestIO;
+    state.write_token  = token;
+    state.write_buffer = nil;
+    state.write_length = length;
+    state.file_offset  = offset;
+    state.file_calls   = state.file_calls + 1;
     ret res[bool, io_error.Error].ok{true};
 }
 
@@ -1814,6 +1916,7 @@ fun make_fixture(fixture: *Fixture, role: Role, pipeline: usize) bool {
     fixture.adapter.submit_readable       = test_readable;
     fixture.adapter.submit_shutdown_write = test_shutdown;
     fixture.adapter.submit_close          = test_close;
+    fixture.adapter.submit_file           = test_file;
     if (!transport.init(?fixture.transport, fixture.adapter, ?fixture.operation_root,
         ?fixture.control_root, ?fixture.transport_slots[0], 3)) { ret false; }
     if (!make_buffers(fixture, 1 << 20, 1 << 20)) { ret false; }
@@ -2849,5 +2952,182 @@ test rejection__status_follows_the_failure {
         != status.URI_TOO_LONG) { ret 6; }
     if (rejected_with("GET /a HTTP/1.1\r\nX: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n\r\n")
         != status.REQUEST_HEADER_FIELDS_TOO_LARGE) { ret 7; }
+    ret 0;
+}
+
+# a body whose bytes lie in a file from offset 100 on
+#[testing]
+rec FileBody {
+    position: u64;
+    end:      u64;
+    released: usize;
+    reader:   body.Reader;
+}
+
+#[testing]
+fun file_body_read(context: ptr, output: *u8, capacity: usize,
+    trailers: *field.Fields) body.Progress {
+    val source: *FileBody = context::*FileBody;
+    if (source.position == source.end) { ret body.complete(body.REUSE_ALLOWED); }
+    output[0]       = source.position::u8;
+    source.position = source.position + 1;
+    ret body.data(1);
+}
+
+#[testing]
+fun file_body_finish(context: ptr, mode: body.Mode, trailers: *field.Fields) body.Progress {
+    ret body.cancelled(body.REUSE_FORBIDDEN);
+}
+
+#[testing]
+fun file_body_complete(context: ptr, token: u64, trailers: *field.Fields) body.Progress {
+    ret body.cancelled(body.REUSE_FORBIDDEN);
+}
+
+#[testing]
+fun file_body_release(context: ptr) {
+    val source: *FileBody = context::*FileBody;
+    source.released = source.released + 1;
+}
+
+#[testing]
+fun file_body_rest(context: ptr) body.FileRange {
+    val source: *FileBody = context::*FileBody;
+    ret body.FileRange{offset: source.position, length: source.end - source.position};
+}
+
+#[testing]
+fun file_body_sent(context: ptr, count: usize) {
+    val source: *FileBody = context::*FileBody;
+    source.position = source.position + count::u64;
+}
+
+# take one request and answer it with 40 bytes of a file, as far as the head
+#[testing]
+fun answer_file(fixture: *Fixture, source: *FileBody, now: time.Instant) bool {
+    val headers: Event = complete_read(fixture, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", false, now);
+    if (headers.kind != EVENT_REQUEST_HEADERS || headers.slot != 0
+        || process(?fixture.engine, now).kind != EVENT_REQUEST_COMPLETE) { ret false; }
+    var item:   field.Field;
+    var fields: field.Fields = field.init(?item, 1, field.limits(1, 32, 16, 16));
+    field.append(?fields, field.Field{name: view.view("Content-Length", 14),
+        value: view.view("40", 2), sensitive: false});
+    if (!prepare_response(?fixture.engine, 0, status.OK, view.view("OK", 2), ?fields, nil, now)) { ret false; }
+
+    source.position = 100;
+    source.end      = 140;
+    source.reader   = body.init_reader(source::ptr, file_body_read, file_body_finish,
+        file_body_complete, file_body_release, body.OWNER_APPLICATION, 1, true, 40,
+        body.limits(1024, 1024, 64), nil, ?fixture.operation_root);
+    if (!body.lend_file(?source.reader, file_body_rest, file_body_sent)) { ret false; }
+
+    # the head leaves by itself, from the write buffer
+    if (offer_file(?fixture.engine, 0, ?source.reader, 30).status != OFFER_OUTPUT
+        || file_pending(?fixture.engine) || !submit_write(?fixture.engine)
+        || fixture.io.file_calls != 0) { ret false; }
+    ret complete_write(fixture, fixture.io.write_length, now).kind == EVENT_NONE;
+}
+
+test offer_file__short_writes_continue_and_the_connection_goes_on {
+    var fixture: Fixture;
+    var source:  FileBody;
+    val now:     time.Instant = test_now(100);
+    if (!make_fixture(?fixture, SERVER, 1) || !answer_file(?fixture, ?source, now)) { ret 1; }
+
+    val first: Offer = offer_file(?fixture.engine, 0, ?source.reader, 30);
+    if (first.status != OFFER_OUTPUT || first.produced != 30
+        || !submit_write(?fixture.engine) || !file_pending(?fixture.engine)
+        || fixture.io.file_offset != 100 || fixture.io.write_length != 30) { ret 2; }
+    # the file is lent, so nothing may read or close it
+    var byte: u8;
+    if (body.read(?source.reader, ?byte, 1).status != body.INVALID
+        || body.cancel_reader(?source.reader).status != body.INVALID
+        || source.released != 0) { ret 3; }
+    if (complete_write(?fixture, 10, now).kind != EVENT_NONE
+        || file_pending(?fixture.engine) || source.position != 110) { ret 4; }
+
+    val rest: Offer = offer_file(?fixture.engine, 0, ?source.reader, 1000);
+    if (rest.produced != 30 || !submit_write(?fixture.engine)
+        || fixture.io.file_offset != 110
+        || complete_write(?fixture, 30, now).kind != EVENT_NONE) { ret 5; }
+
+    # what is left is the end, which the reader tells
+    if (offer_file(?fixture.engine, 0, ?source.reader, 1000).status != OFFER_BODY
+        || body.read(?source.reader, ?byte, 1).status != body.COMPLETE
+        || source.released != 1
+        || offer(?fixture.engine, 0, nil, 0, true).status != OFFER_DONE
+        || !fixture.slots[0].outbound_complete
+        || !release(?fixture.engine, 0, now)) { ret 6; }
+    if (complete_read(?fixture, "GET /2 HTTP/1.1\r\nHost: x\r\n\r\n", false, now).kind
+        != EVENT_REQUEST_HEADERS) { ret 7; }
+    ret 0;
+}
+
+test offer_file__unsupported_goes_on_with_bytes {
+    var fixture: Fixture;
+    var source:  FileBody;
+    val now:     time.Instant = test_now(100);
+    if (!make_fixture(?fixture, SERVER, 1) || !answer_file(?fixture, ?source, now)) { ret 1; }
+    if (offer_file(?fixture.engine, 0, ?source.reader, 10).status != OFFER_OUTPUT
+        || !submit_write(?fixture.engine)
+        || complete_write(?fixture, 10, now).kind != EVENT_NONE) { ret 2; }
+    if (offer_file(?fixture.engine, 0, ?source.reader, 30).status != OFFER_OUTPUT
+        || !submit_write(?fixture.engine)) { ret 3; }
+    var refused: transport.Completion = transport.failed(fixture.io.write_token, transport.WRITE, 0,
+        io_error.make(io_error.UNSUPPORTED, io_error.OP_WRITE));
+    if (complete_io(?fixture.engine, ?refused, now).kind != EVENT_NONE
+        || refused.status != transport.IO_UNSUPPORTED
+        || file_pending(?fixture.engine) || source.position != 110) { ret 4; }
+    # the reader has every byte that was not sent, and the write side still works
+    var byte: u8;
+    if (offer_file(?fixture.engine, 0, ?source.reader, 30).status != OFFER_BODY
+        || body.read(?source.reader, ?byte, 1).status != body.DATA || byte != 110
+        || !flush_offer(?fixture, 0, ?byte, 1, false, now, false)) { ret 5; }
+    ret 0;
+}
+
+test offer_file__failure_returns_the_file {
+    var cut:    Fixture;
+    var source: FileBody;
+    val now:    time.Instant = test_now(100);
+    if (!make_fixture(?cut, SERVER, 1) || !answer_file(?cut, ?source, now)) { ret 1; }
+    if (offer_file(?cut.engine, 0, ?source.reader, 30).status != OFFER_OUTPUT
+        || !submit_write(?cut.engine)) { ret 2; }
+    var failed: transport.Completion = transport.failed(cut.io.write_token, transport.WRITE, 0,
+        io_error.make(io_error.IO, io_error.OP_WRITE));
+    if (complete_io(?cut.engine, ?failed, now).kind != EVENT_ERROR || cut.engine.state != FAILED
+        || file_pending(?cut.engine)) { ret 3; }
+
+    # a write on its way keeps the file through a cancellation until it settles
+    var flying: Fixture;
+    if (!make_fixture(?flying, SERVER, 1) || !answer_file(?flying, ?source, now)) { ret 4; }
+    if (offer_file(?flying.engine, 0, ?source.reader, 30).status != OFFER_OUTPUT
+        || !submit_write(?flying.engine) || !cancel_connection(?flying.engine)
+        || !file_pending(?flying.engine)) { ret 5; }
+    var stopped: transport.Completion = transport.failed(flying.io.write_token, transport.WRITE, 0,
+        io_error.make(io_error.CANCELLED, io_error.OP_WRITE));
+    complete_io(?flying.engine, ?stopped, now);
+    if (file_pending(?flying.engine) || body.cancel_reader(?source.reader).status != body.CANCELLED
+        || source.released == 0) { ret 6; }
+
+    # one that was never submitted goes back at once
+    var staged: Fixture;
+    if (!make_fixture(?staged, SERVER, 1) || !answer_file(?staged, ?source, now)) { ret 7; }
+    if (offer_file(?staged.engine, 0, ?source.reader, 30).status != OFFER_OUTPUT
+        || !cancel_connection(?staged.engine) || file_pending(?staged.engine)) { ret 8; }
+    ret 0;
+}
+
+test offer_file__reads_when_the_transport_or_body_cannot {
+    var fixture: Fixture;
+    var source:  FileBody;
+    val now:     time.Instant = test_now(100);
+    if (!make_fixture(?fixture, SERVER, 1) || !answer_file(?fixture, ?source, now)) { ret 1; }
+    source.reader.f_file = nil;
+    if (offer_file(?fixture.engine, 0, ?source.reader, 30).status != OFFER_BODY) { ret 2; }
+    source.reader.f_file                  = file_body_rest;
+    fixture.transport.adapter.submit_file = nil;
+    if (offer_file(?fixture.engine, 0, ?source.reader, 30).status != OFFER_BODY
+        || fixture.engine.write_length != 0) { ret 3; }
     ret 0;
 }

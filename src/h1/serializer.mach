@@ -309,6 +309,30 @@ fun hex_digit(value: u8) u8 {
     ret 'a' + value - 10;
 }
 
+# how much of the body may go out past the serializer, straight to the transport
+#
+# only a body framed by its length can: the head must have left, and there is
+# nothing to write between its bytes
+# ---
+# serializer: the serializer
+# ret:        the bytes still to come, or 0 when they have to go through `write`
+pub fun body_open(serializer: *Serializer) u64 {
+    if (serializer == nil || !serializer.initialized || serializer.phase != SERIALIZE_BODY
+        || serializer.plan.mode != framing.FRAME_LENGTH) { ret 0; }
+    ret serializer.plan.length - serializer.body_written;
+}
+
+# count body bytes that were sent past the serializer
+# ---
+# serializer: the serializer
+# count:      the bytes sent
+# ret:        whether the body had room for them
+pub fun body_sent(serializer: *Serializer, count: usize) bool {
+    if (count::u64 > body_open(serializer)) { ret false; }
+    serializer.body_written = serializer.body_written + count::u64;
+    ret true;
+}
+
 pub fun write(serializer: *Serializer, output: *u8, output_capacity: usize,
     body: *u8, body_length: usize, body_final: bool) Write {
     if (serializer == nil || !serializer.initialized || (output == nil && output_capacity != 0)

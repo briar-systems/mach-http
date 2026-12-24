@@ -6,6 +6,7 @@ use std.chrono.time;
 use io_error: std.io.error;
 use std.io.lifecycle;
 use io_runtime: std.io.runtime;
+use io_stream:  std.io.stream;
 use std.memory;
 use std.sync.cancel;
 use std.sync.mutex;
@@ -53,6 +54,8 @@ pub val IO_ERROR:     Status = 3;
 pub val IO_CANCELLED: Status = 4;
 pub val IO_TIMED_OUT: Status = 5;
 pub val IO_CLOSED:    Status = 6;
+# a file cannot be sent this way. nothing was sent and the write side stays open
+pub val IO_UNSUPPORTED: Status = 7;
 
 pub def EndpointState: u8;
 pub val ENDPOINT_OPEN:    EndpointState = 1;
@@ -78,6 +81,7 @@ pub rec Completion {
 # ok false or error retains ownership, and completion starts only after callback return
 pub def SubmitBufferFun:  fun(ptr, Token, *cancel.Scope, *u8, usize) res[bool, io_error.Error];
 pub def SubmitControlFun: fun(ptr, Token, *cancel.Scope) res[bool, io_error.Error];
+pub def SubmitFileFun:    fun(ptr, Token, *cancel.Scope, io_stream.File, u64, usize) res[bool, io_error.Error];
 
 # plaintext and secured adapters satisfy exactly the same logical byte-stream API
 # secured adapters drive handshake reads and writes before publishing completion
@@ -89,6 +93,11 @@ pub def SubmitControlFun: fun(ptr, Token, *cancel.Scope) res[bool, io_error.Erro
 # an adapter that buffers bytes above the socket, such as TLS holding decrypted
 # plaintext the socket no longer shows, completes the wait at once while any such
 # byte is held, and only waits on the socket when its own buffer is empty
+#
+# submit_file is optional, and nil where bytes have to pass through the adapter. it
+# writes a range of a file and completes as a WRITE with the bytes sent, which may
+# be fewer than asked for. the file is borrowed until then. IO_UNSUPPORTED answers
+# for a file or stream that cannot do it
 pub rec Adapter {
     runtime:               *io_runtime.Runtime;
     context:               ptr;
@@ -98,13 +107,16 @@ pub rec Adapter {
     submit_write:          SubmitBufferFun;
     submit_shutdown_write: SubmitControlFun;
     submit_close:          SubmitControlFun;
+    submit_file:           SubmitFileFun;
 }
 
 pub def RuntimeBufferFun:  fun(ptr, *cancel.Scope, *u8, usize, usize) res[io_runtime.Token, io_error.Error];
 pub def RuntimeControlFun: fun(ptr, *cancel.Scope, usize) res[io_runtime.Token, io_error.Error];
+pub def RuntimeFileFun:    fun(ptr, *cancel.Scope, io_stream.File, u64, usize, usize) res[io_runtime.Token, io_error.Error];
 
 # this facade adapts runtime streams whose completion kind matches the logical operation
 # submit_readable maps to a runtime readiness wait such as net.async.submit_readable
+# submit_file is optional and maps to a file send such as net.async.submit_send_file
 pub rec RuntimeStream {
     runtime:               *io_runtime.Runtime;
     context:               ptr;
@@ -113,6 +125,7 @@ pub rec RuntimeStream {
     submit_write:          RuntimeBufferFun;
     submit_shutdown_write: RuntimeControlFun;
     submit_close:          RuntimeControlFun;
+    submit_file:           RuntimeFileFun;
 }
 
 val SLOT_FREE: u8 = 0;
@@ -126,9 +139,19 @@ pub rec Slot {
     kind:       Kind;
     buffer:     *u8;
     length:     usize;
+    from_file:  bool;
     context:    usize;
     scope:      *cancel.Scope;
     attachment: lifecycle.Attachment;
+}
+
+# what a data operation moves: a buffer, or a range of a file for a write
+rec Payload {
+    buffer:    *u8;
+    from_file: bool;
+    file:      io_stream.File;
+    offset:    u64;
+    length:    usize;
 }
 
 pub rec Snapshot {
@@ -279,7 +302,7 @@ fun allowed_locked(transport: *Transport, kind: Kind) bool {
     ret kind == CLOSE && !transport.close_started;
 }
 
-fun claim_locked(transport: *Transport, kind: Kind, buffer: *u8, length: usize,
+fun claim_locked(transport: *Transport, kind: Kind, payload: Payload,
     context: usize, scope: *cancel.Scope, token: *Token) bool {
     if (!allowed_locked(transport, kind)) { ret false; }
     var offset: usize = 0;
@@ -294,8 +317,9 @@ fun claim_locked(transport: *Transport, kind: Kind, buffer: *u8, length: usize,
             slot.generation     = generation;
             slot.token          = Token{index: index::u32, generation: generation};
             slot.kind           = kind;
-            slot.buffer         = buffer;
-            slot.length         = length;
+            slot.buffer         = payload.buffer;
+            slot.length         = payload.length;
+            slot.from_file      = payload.from_file;
             slot.context        = context;
             slot.scope          = scope;
             slot.state          = SLOT_LIVE;
@@ -310,11 +334,12 @@ fun claim_locked(transport: *Transport, kind: Kind, buffer: *u8, length: usize,
 
 fun release_locked(transport: *Transport, slot: *Slot) {
     lifecycle.settle(?slot.attachment);
-    slot.state   = SLOT_FREE;
-    slot.buffer  = nil;
-    slot.length  = 0;
-    slot.context = 0;
-    slot.scope   = nil;
+    slot.state     = SLOT_FREE;
+    slot.buffer    = nil;
+    slot.length    = 0;
+    slot.from_file = false;
+    slot.context   = 0;
+    slot.scope     = nil;
 }
 
 fun mark_pending_locked(transport: *Transport, kind: Kind) {
@@ -326,13 +351,15 @@ fun mark_pending_locked(transport: *Transport, kind: Kind) {
     }
 }
 
-fun submit_buffer(transport: *Transport, kind: Kind, scope: *cancel.Scope, buffer: *u8,
-    length: usize, context: usize) res[Token, io_error.Error] {
+fun submit_data(transport: *Transport, kind: Kind, scope: *cancel.Scope, payload: Payload,
+    context: usize) res[Token, io_error.Error] {
     val operation: io_error.Operation = operation_for(kind);
     if (transport == nil || !transport.initialized || scope == nil
-        || scope.root != transport.operation_root || (buffer == nil && length != 0)
+        || scope.root != transport.operation_root
+        || (payload.buffer == nil && !payload.from_file && payload.length != 0)
+        || (payload.from_file && kind != WRITE)
         || (kind != READ && kind != WRITE && kind != READABLE)
-        || (kind == READABLE && length != 0)) {
+        || (kind == READABLE && payload.length != 0)) {
         ret res[Token, io_error.Error].err{invalid(operation)};
     }
     val reason: cancel.Reason = cancel.reason(scope);
@@ -347,19 +374,25 @@ fun submit_buffer(transport: *Transport, kind: Kind, scope: *cancel.Scope, buffe
         ret res[Token, io_error.Error].err{busy(operation)};
     }
     var token: Token;
-    if (!claim_locked(transport, kind, buffer, length, context, scope, ?token)) {
+    if (!claim_locked(transport, kind, payload, context, scope, ?token)) {
         mutex.unlock(?transport.lock);
         ret res[Token, io_error.Error].err{busy(operation)};
     }
     var submitted: res[bool, io_error.Error];
     if (kind == READ) {
-        submitted = transport.adapter.submit_read(transport.adapter.context, token, scope, buffer, length);
+        submitted = transport.adapter.submit_read(transport.adapter.context, token, scope,
+            payload.buffer, payload.length);
     }
     or (kind == READABLE) {
         submitted = transport.adapter.submit_readable(transport.adapter.context, token, scope);
     }
+    or (payload.from_file) {
+        submitted = transport.adapter.submit_file(transport.adapter.context, token, scope,
+            payload.file, payload.offset, payload.length);
+    }
     or {
-        submitted = transport.adapter.submit_write(transport.adapter.context, token, scope, buffer, length);
+        submitted = transport.adapter.submit_write(transport.adapter.context, token, scope,
+            payload.buffer, payload.length);
     }
     if ((sel submitted.err)) {
         val failure: io_error.Error = submitted.err;
@@ -379,18 +412,41 @@ fun submit_buffer(transport: *Transport, kind: Kind, scope: *cancel.Scope, buffe
 
 pub fun read(transport: *Transport, scope: *cancel.Scope, buffer: *u8, length: usize,
     context: usize) res[Token, io_error.Error] {
-    ret submit_buffer(transport, READ, scope, buffer, length, context);
+    ret submit_data(transport, READ, scope, Payload{buffer: buffer, length: length}, context);
 }
 
 # wait for readability without a buffer, see Adapter
 pub fun readable(transport: *Transport, scope: *cancel.Scope,
     context: usize) res[Token, io_error.Error] {
-    ret submit_buffer(transport, READABLE, scope, nil, 0, context);
+    ret submit_data(transport, READABLE, scope, Payload{}, context);
 }
 
 pub fun write(transport: *Transport, scope: *cancel.Scope, buffer: *u8, length: usize,
     context: usize) res[Token, io_error.Error] {
-    ret submit_buffer(transport, WRITE, scope, buffer, length, context);
+    ret submit_data(transport, WRITE, scope, Payload{buffer: buffer, length: length}, context);
+}
+
+# whether this transport can be asked to write a range of a file
+pub fun sends_files(transport: *Transport) bool {
+    ret transport != nil && transport.initialized && transport.adapter.submit_file::usize != 0;
+}
+
+# write a range of a file, see Adapter
+# ---
+# transport: a transport that `sends_files`
+# scope:     the scope the write joins
+# file:      the open file, borrowed until the write completes
+# offset:    where in the file the range starts
+# length:    how many bytes to write, at least one. fewer may be written
+# context:   the caller's context, carried to the completion
+# ret:       the write's token, or the refusal
+pub fun write_file(transport: *Transport, scope: *cancel.Scope, file: io_stream.File,
+    offset: u64, length: usize, context: usize) res[Token, io_error.Error] {
+    if (!sends_files(transport) || length == 0) {
+        ret res[Token, io_error.Error].err{invalid(io_error.OP_WRITE)};
+    }
+    ret submit_data(transport, WRITE, scope,
+        Payload{from_file: true, file: file, offset: offset, length: length}, context);
 }
 
 fun submit_control(transport: *Transport, kind: Kind, scope: *cancel.Scope,
@@ -414,7 +470,7 @@ fun submit_control(transport: *Transport, kind: Kind, scope: *cancel.Scope,
         ret res[Token, io_error.Error].err{busy(operation)};
     }
     var token: Token;
-    if (!claim_locked(transport, kind, nil, 0, context, scope, ?token)) {
+    if (!claim_locked(transport, kind, Payload{}, context, scope, ?token)) {
         mutex.unlock(?transport.lock);
         ret res[Token, io_error.Error].err{busy(operation)};
     }
@@ -507,7 +563,7 @@ pub fun failed(token: Token, kind: Kind, count: usize, failure: io_error.Error) 
 }
 
 fun status_valid(status: Status) bool {
-    ret status >= IO_COMPLETE && status <= IO_CLOSED;
+    ret status >= IO_COMPLETE && status <= IO_UNSUPPORTED;
 }
 
 # a failed write closes its own side alone. what the peer sent before it closed
@@ -540,7 +596,8 @@ pub fun complete(transport: *Transport, completion: *Completion) bool {
     mutex.lock(?transport.lock);
     val slot: *Slot = slot_for_locked(transport, completion.token);
     if (slot == nil || completion.kind != slot.kind || !status_valid(completion.status)
-        || (completion.status == IO_END && slot.kind != READ && slot.kind != READABLE)) {
+        || (completion.status == IO_END && slot.kind != READ && slot.kind != READABLE)
+        || (completion.status == IO_UNSUPPORTED && !slot.from_file)) {
         mutex.unlock(?transport.lock);
         ret false;
     }
@@ -548,6 +605,10 @@ pub fun complete(transport: *Transport, completion: *Completion) bool {
         completion.status = IO_ERROR;
         completion.count  = 0;
         completion.error  = adapter_failure(operation_for(slot.kind));
+    }
+    or (completion.status == IO_ERROR && slot.from_file && completion.count == 0
+        && completion.error.kind == io_error.UNSUPPORTED) {
+        completion.status = IO_UNSUPPORTED;
     }
     or (completion.status == IO_ERROR && io_error.retryable(completion.error)) {
         completion.error = adapter_failure(operation_for(slot.kind));
@@ -672,6 +733,17 @@ fun runtime_write(context: ptr, token: Token, scope: *cancel.Scope, buffer: *u8,
     ret runtime_submit_buffer(stream, token, scope, buffer, length, stream.submit_write);
 }
 
+fun runtime_file(context: ptr, token: Token, scope: *cancel.Scope, file: io_stream.File,
+    offset: u64, length: usize) res[bool, io_error.Error] {
+    val stream:    *RuntimeStream                        = context::*RuntimeStream;
+    val submitted: res[io_runtime.Token, io_error.Error] = stream.submit_file(
+        stream.context, scope, file, offset, length, token_context(token));
+    if ((sel submitted.err)) {
+        ret res[bool, io_error.Error].err{submitted.err};
+    }
+    ret res[bool, io_error.Error].ok{true};
+}
+
 fun runtime_submit_control(stream: *RuntimeStream, token: Token, scope: *cancel.Scope,
     submit: RuntimeControlFun) res[bool, io_error.Error] {
     val submitted: res[io_runtime.Token, io_error.Error] = submit(
@@ -709,6 +781,8 @@ pub fun make_runtime_adapter(adapter: *Adapter, stream: *RuntimeStream,
     adapter.submit_write          = runtime_write;
     adapter.submit_shutdown_write = runtime_shutdown_write;
     adapter.submit_close          = runtime_close;
+    adapter.submit_file           = nil;
+    if (stream.submit_file::usize != 0) { adapter.submit_file = runtime_file; }
     ret true;
 }
 
