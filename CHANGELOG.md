@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-12-24
+
 ### Changed
 
 - **Breaking:** the HTTP/3 engine borrows the peer's critical stream buffers, both QPACK dynamic tables with their sections, and the instruction queues from `h3.Storage.source` on `connection_lane`, and gives them back when they hold nothing (#239). `h3.Storage` keeps `source`, `account` and `pending_release`, and `CriticalMemory` is gone. An idle connection with empty tables holds only its stream records and index. A refused buffer is back pressure: the stream waits unread and `process` returns `EVENT_MEMORY_BLOCKED`.
