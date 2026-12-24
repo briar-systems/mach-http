@@ -161,7 +161,8 @@ pub rec TransportRead {
     error:             u64;
 }
 
-# write copies accepted bytes before returning
+# write copies accepted bytes before returning. it and finish answer
+# TRANSPORT_CANCELLED once the peer asked for no more of the stream
 pub rec TransportWrite {
     status:             TransportStatus;
     count:              usize;
@@ -1971,6 +1972,13 @@ fun settle_feedback[T](engine: *Engine[T], stream: *Stream) Room {
 }
 
 fun stream_failure[T](engine: *Engine[T], stream: *Stream, code: u64) Event {
+    ret close_stream[T](engine, stream, code, local_reset(code), EVENT_STREAM_ERROR);
+}
+
+# resets both sides of a stream with `code` and reports it as `kind`. its
+# exchange closes for the reason `why`
+fun close_stream[T](engine: *Engine[T], stream: *Stream, code: u64,
+    why: exchange.Closure, kind: EventKind) Event {
     if (stream == nil || stream.critical) {
         ret fail_connection[T](engine, ERROR_PROTOCOL, H3_CLOSED_CRITICAL_STREAM);
     }
@@ -1990,11 +1998,11 @@ fun stream_failure[T](engine: *Engine[T], stream: *Stream, code: u64) Event {
                 ret fail_connection[T](engine, ERROR_LIMIT, H3_EXCESSIVE_LOAD);
             }
         }
-        if (stream.exchange != nil) { exchange.close_exchange(stream.exchange, local_reset(code)); }
+        if (stream.exchange != nil) { exchange.close_exchange(stream.exchange, why); }
         mark_closed[T](engine, stream);
         stream.reset_code = code;
     }
-    var result: Event = stream_event[T](engine, EVENT_STREAM_ERROR, stream);
+    var result: Event = stream_event[T](engine, kind, stream);
     result.code = code;
     ret result;
 }
@@ -2251,6 +2259,9 @@ fun write_queue[T](engine: *Engine[T], local: *LocalStream,
     }
     if (written.status == TRANSPORT_BLOCKED || written.status == TRANSPORT_EMPTY) {
         ret base_event[T](engine, EVENT_BLOCKED);
+    }
+    if (written.status == TRANSPORT_CANCELLED) {
+        ret fail_connection[T](engine, ERROR_PROTOCOL, H3_CLOSED_CRITICAL_STREAM);
     }
     if (written.status != TRANSPORT_OK) {
         ret transport_failure[T](engine, answer(written.status, written.error));
@@ -3041,6 +3052,26 @@ pub fun offer_data[T](engine: *Engine[T], id: u64, input: *u8,
         produced: stream.output_length, stream_id: id, error: ERROR_NONE};
 }
 
+# the peer takes no more of what this side sends on the stream, which ends it for
+# a server, whose response is no longer wanted. a server may stop a request it has
+# answered (rfc 9114 section 4.1), so a client drops the rest and reads on
+fun output_stopped[T](engine: *Engine[T], stream: *Stream) Event {
+    stream.output_length     = 0;
+    stream.output_offset     = 0;
+    stream.output_end_stream = false;
+    if (engine.output_streams != 0) { engine.output_streams = engine.output_streams - 1; }
+    if (engine.role == SERVER) {
+        ret close_stream[T](engine, stream, H3_REQUEST_CANCELLED,
+            peer_reset(H3_REQUEST_CANCELLED), EVENT_STREAM_RESET);
+    }
+    val cancelled: TransportOperation = engine.transport.cancel_send(
+        engine.transport.context, stream.transport_stream, H3_REQUEST_CANCELLED);
+    if (cancelled.status != TRANSPORT_OK) { ret transport_failure[T](engine, cancelled); }
+    close_local_side[T](engine, stream);
+    note_moved[T](engine, stream);
+    ret base_event[T](engine, EVENT_NONE);
+}
+
 # a blocked write parks the output until the transport reports the stream writable
 fun flush_request_output[T](engine: *Engine[T], stream: *Stream) Event {
     if (!stream.live || stream.kind != STREAM_REQUEST || stream_terminal(stream)
@@ -3061,6 +3092,7 @@ fun flush_request_output[T](engine: *Engine[T], stream: *Stream) Event {
             stream.write_parked = true;
             ret base_event[T](engine, EVENT_BLOCKED);
         }
+        if (written.status == TRANSPORT_CANCELLED) { ret output_stopped[T](engine, stream); }
         if (written.status != TRANSPORT_OK) {
             ret transport_failure[T](engine, answer(written.status, written.error));
         }
@@ -3078,6 +3110,7 @@ fun flush_request_output[T](engine: *Engine[T], stream: *Stream) Event {
             stream.write_parked = true;
             ret base_event[T](engine, EVENT_BLOCKED);
         }
+        if (finished.status == TRANSPORT_CANCELLED) { ret output_stopped[T](engine, stream); }
         if (finished.status != TRANSPORT_OK) {
             ret transport_failure[T](engine, finished);
         }
@@ -3316,7 +3349,10 @@ fun service_stream[T](engine: *Engine[T], stream: *Stream) Event {
         or                        { note_moved[T](engine, stream); }
     }
     val flushed: Event = flush_request_output[T](engine, stream);
-    if (flushed.kind != EVENT_NONE && flushed.kind != EVENT_BLOCKED) { ret flushed; }
+    if (flushed.kind != EVENT_NONE && flushed.kind != EVENT_BLOCKED) {
+        settle_tables[T](engine);
+        ret flushed;
+    }
     val result: Event = process_one_stream[T](engine, stream);
     settle_critical[T](engine, stream);
     settle_tables[T](engine);
@@ -3717,6 +3753,7 @@ rec TestWire {
     stop_acked:        bool;
     released:          bool;
     write_blocked:     bool;
+    write_stopped:     bool;
 }
 
 #[testing]
@@ -3816,6 +3853,14 @@ fun wire_feed(io: *TestTransport, wire: *TestWire, input: *u8, length: usize,
 fun wire_reset(io: *TestTransport, wire: *TestWire, code: u64) {
     wire.reset             = true;
     wire.application_error = code;
+    test_signal(io, wire.handle, false, false, true);
+}
+
+# the peer asked for no more of what this side sends
+#[testing]
+fun wire_stop(io: *TestTransport, wire: *TestWire) {
+    wire.write_stopped = true;
+    wire.write_blocked = false;
     test_signal(io, wire.handle, false, false, true);
 }
 
@@ -3982,6 +4027,11 @@ fun test_write(context: *TestTransport, value: StreamHandle,
             connection_blocked: false, stream_blocked: false,
             storage_blocked:    false, error: 1};
     }
+    if (wire.write_stopped) {
+        ret TransportWrite{status: TRANSPORT_CANCELLED, count: 0,
+            connection_blocked: false, stream_blocked: false,
+            storage_blocked:    false, error: 0};
+    }
     if (wire.write_blocked) {
         ret TransportWrite{status: TRANSPORT_BLOCKED, count: 0,
             connection_blocked: false, stream_blocked: true,
@@ -4005,7 +4055,8 @@ fun test_finish(context: *TestTransport, value: StreamHandle) TransportOperation
     if (wire != nil && wire.write_blocked) {
         ret TransportOperation{status: TRANSPORT_BLOCKED, error: 0};
     }
-    if (wire == nil) { ret TransportOperation{status: TRANSPORT_ERROR, error: 1}; }
+    if (wire == nil)        { ret TransportOperation{status: TRANSPORT_ERROR, error: 1}; }
+    if (wire.write_stopped) { ret TransportOperation{status: TRANSPORT_CANCELLED, error: 0}; }
     wire.finished = true;
     ret TransportOperation{status: TRANSPORT_OK, error: 0};
 }
@@ -6512,6 +6563,89 @@ fun taken_request(fixture: *Fixture, storage: *ExchangeMemory) *TestWire {
         || !bind_exchange[TestTransport](?fixture.engine, 0, ?storage.exchange)
         || !release_event[TestTransport](?fixture.engine, 0, request.generation)) { ret nil; }
     ret wire;
+}
+
+# a client that wants no more of one response leaves the others alone
+test output__stopped_by_the_peer_ends_the_stream_alone {
+    var finishing: usize = 0;
+    for (finishing < 2) {
+        var fixture: Fixture;
+        var storage: ExchangeMemory;
+        if (!make_fixture(?fixture, SERVER, test_config())
+            || server_handshake(?fixture).kind != EVENT_SETTINGS) { ret 1; }
+        val wire: *TestWire = taken_request(?fixture, ?storage);
+        if (wire == nil) { ret 2; }
+        var request_bytes:  [16]u8;
+        val request_length: usize     = static_request(?request_bytes[0], 16);
+        val other:          *TestWire = peer_stream(?fixture, 4, ?request_bytes[0],
+            request_length, true);
+        val request:       Event = drive(?fixture, EVENT_REQUEST_HEADERS, 32);
+        var other_storage: ExchangeMemory;
+        if (other == nil || request.stream_id != 4
+            || !make_exchange(?other_storage, request.generation, 4)
+            || !bind_exchange[TestTransport](?fixture.engine, 4, ?other_storage.exchange)
+            || !release_event[TestTransport](?fixture.engine, 4, request.generation)) { ret 3; }
+        var response: [1]field.Field;
+        response[0] = named(":status", 7, "200", 3);
+        if (finishing == 0) { wire.write_blocked = true; }
+        if (send_headers[TestTransport](?fixture.engine, 0, ?response[0], 1, false,
+            false).status != OFFER_OUTPUT) { ret 4; }
+        drive(?fixture, EVENT_STREAM_RESET, 4);
+        # one stops ahead of the write, the other between the last write and the finish
+        wire_stop(?fixture.io, wire);
+        if (finishing == 1
+            && offer_data[TestTransport](?fixture.engine, 0, nil, 0, true).status == OFFER_ERROR) {
+            ret 5;
+        }
+        val reset: Event = drive(?fixture, EVENT_STREAM_RESET, 16);
+        if (reset.kind != EVENT_STREAM_RESET || reset.stream_id != 0
+            || reset.code != H3_REQUEST_CANCELLED || !wire.send_cancelled
+            || !wire.receive_cancelled
+            || !closure_is(?storage, exchange.CAUSE_PEER_RESET, H3_REQUEST_CANCELLED)) { ret 6; }
+        if (send_headers[TestTransport](?fixture.engine, 4, ?response[0], 1, true,
+            false).status != OFFER_OUTPUT) { ret 7; }
+        drive(?fixture, EVENT_STREAM_RESET, 8);
+        if (!other.finished || fixture.engine.state != OPEN || fixture.io.close_calls != 0
+            || fixture.engine.output_streams != 0) { ret 8; }
+        finishing = finishing + 1;
+    }
+    ret 0;
+}
+
+# rfc 9114 section 4.1: a server that has answered may stop the request, and its
+# response still counts
+test output__stopped_request_leaves_the_response {
+    var fixture: Fixture;
+    if (!make_fixture(?fixture, CLIENT, test_config())
+        || client_handshake(?fixture).kind != EVENT_SETTINGS) { ret 1; }
+    val id:     u64     = open_request[TestTransport](?fixture.engine, nil);
+    val stream: *Stream = stream_for[TestTransport](?fixture.engine, id);
+    if (stream == nil) { ret 2; }
+    val wire:    *TestWire = test_wire(?fixture.io, stream.transport_stream);
+    var request: [4]field.Field;
+    request[0] = named(":method", 7, "POST", 4);
+    request[1] = named(":scheme", 7, "https", 5);
+    request[2] = named(":authority", 10, "a", 1);
+    request[3] = named(":path", 5, "/", 1);
+    if (wire == nil || send_headers[TestTransport](?fixture.engine, id, ?request[0], 4,
+        false, false).status != OFFER_OUTPUT) { ret 3; }
+    drive(?fixture, EVENT_STREAM_RESET, 4);
+    var byte: [1]u8;
+    wire_stop(?fixture.io, wire);
+    if (offer_data[TestTransport](?fixture.engine, id, ?byte[0], 1, false).consumed != 1) { ret 4; }
+    # a head of the static table's :status 200
+    var block:    [3]u8 = [3]u8{0, 0, 0xd9};
+    var response: [8]u8;
+    val length:   usize = append_frame(?response[0], 8, frame.FRAME_HEADERS, ?block[0], 3);
+    wire_feed(?fixture.io, wire, ?response[0], length, true);
+    val answered: Event = drive(?fixture, EVENT_RESPONSE_HEADERS, 16);
+    if (answered.kind != EVENT_RESPONSE_HEADERS || answered.headers.status != 200
+        || !release_event[TestTransport](?fixture.engine, id, answered.generation)
+        || drive(?fixture, EVENT_STREAM_END, 16).kind != EVENT_STREAM_END) { ret 5; }
+    if (!wire.send_cancelled || wire.receive_cancelled || stream.state != STREAM_CLOSED
+        || stream.reset_code != H3_NO_ERROR || fixture.engine.output_streams != 0
+        || fixture.io.close_calls != 0) { ret 6; }
+    ret 0;
 }
 
 test send_headers__connection_specific_names_refused {
