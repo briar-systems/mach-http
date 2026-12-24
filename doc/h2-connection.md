@@ -139,7 +139,11 @@ still has work after its unit is serviced goes back to the tail of the queue, so
 streams take turns.
 
 `EVENT_NEED_READ` means that nothing remains without new input. The engine never
-returns `EVENT_NONE` from `process` with work still queued. `complete_io` returns
+returns `EVENT_NONE` from `process` with work still queued. `EVENT_BLOCKED` means
+that input remains and is not parsed, because the answers it could need have no room
+until output leaves. Submit the output and call `process` again when a write
+completes. A peer that asks faster than it reads is slowed down this way, and never
+loses the connection for it. `complete_io` returns
 the result of `process` for a read completion, so the same rules apply to it.
 
 ```text
@@ -147,6 +151,7 @@ loop:
     event = process(engine, now)       # or the result of complete_io
     if event.kind == EVENT_PENDING:    continue
     if event.kind == EVENT_NEED_READ:  submit_read, then wait for a completion
+    if event.kind == EVENT_BLOCKED:    submit_write, then wait for its completion
     otherwise:                         handle the event (release or consume it), continue
     whenever output may exist:         submit_write until it returns false
     when next_deadline(engine) passes: tick(engine, now) until it returns EVENT_NONE
@@ -169,8 +174,8 @@ and the engine cannot drift apart.
 
 | Work | Driven by | Pending when |
 | --- | --- | --- |
-| output | `submit_write` | a frame is staged, or one can be framed: the client preface, a queued control frame, a header block, or a connection or stream WINDOW_UPDATE owed, and no write or close is in flight |
-| an event | `process` | a GOAWAY retry is queued, unparsed input remains, or the peer's end of stream has not been reported yet, and the engine has neither failed nor submitted its close |
+| output | `submit_write` | a frame is staged, or one can be framed: the client preface, a queued control frame, a header block, a stream's reset, or a connection or stream WINDOW_UPDATE owed, and no write or close is in flight |
+| an event | `process` | a GOAWAY retry is queued, unparsed input remains and its answers have room, or the peer's end of stream has not been reported yet, and the engine has neither failed nor submitted its close |
 | data | `writable_stream`, `offer_data` | a writable stream has window, the connection window is open and no output is waiting |
 | the close | `progress_close` | the engine failed, or sent its final GOAWAY with no active stream, and every output has settled |
 
@@ -416,8 +421,11 @@ wire unchanged, as the caller's signal to the peer, and stores only the weight.
 
 ## Shutdown and ownership
 
-PING acknowledgements, SETTINGS acknowledgements, resets, window updates, and
-GOAWAY frames use the bounded control queue. Partial writes retain the stable engine
+PING acknowledgements, SETTINGS acknowledgements, window updates, and GOAWAY frames
+use the bounded control queue, as does the reset that answers a frame on a stream the
+engine no longer has. The reset of a stream it has waits in the stream's own record,
+so any number of streams can end at once. `release_stream` still succeeds at once,
+and the record is free again when the reset is framed. Partial writes retain the stable engine
 buffer until the matching transport completion. Stale or mismatched completion
 tokens fail the connection.
 

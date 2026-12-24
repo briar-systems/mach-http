@@ -201,17 +201,17 @@ generation until `release_stream` succeeds, and reuse then advances the generati
 
 `max_requests` and `max_peer_unidirectional` are enforced independently. A request
 beyond the request budget is rejected with `H3_REQUEST_REJECTED`, and a QPACK Stream
-Cancellation is queued without admitting the request. Rejecting a request never
-consumes a stream record, so its handle is held in the pending-release array until the
-transport settles it. Exhausting the peer unidirectional budget is a connection-level
-excessive-load failure because doing otherwise could discard a required critical
-stream.
+Cancellation is queued without admitting the request. Rejecting a request takes
+no stream record and no memory. Exhausting the peer unidirectional budget is a
+connection-level excessive-load failure because doing otherwise could discard a
+required critical stream.
 
-`max_pending_release` bounds the handles awaiting release and must be sized against
-the peer-initiated streams the transport can hand over between two `process` calls,
-which in steady state is the peer's stream concurrency limit. Exhausting it is a
-connection-level excessive-load failure, because the alternative is abandoning a
-transport handle the peer is still owed credit for.
+The transport keeps a stream until the peer has acknowledged its end. `release_stream`
+gives the stream's buffers back at once, and its record stays on a releasing list
+until `process` finds the transport done with it. So a host whose transport lets the
+peer open more streams than `max_requests` before the ended ones settle sees the
+excess rejected. Up to eight rejected streams settle at a time, and a further one
+waits unread for a round trip.
 
 Common HTTP limits remain independent of QPACK limits. Request, response,
 informational, and trailer regular fields use their own count, byte, name, and value

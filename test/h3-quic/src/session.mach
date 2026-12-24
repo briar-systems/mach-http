@@ -40,7 +40,6 @@ pub rec Session {
     pool:     buffers.Pool;
     source:   buffers.Source;
     account:  buffers.Account;
-    pending:  [4]h3.StreamHandle;
     engine:   h3.Engine[adapter.Adapter];
     handler:  HandlerFun;
     context:  ptr;
@@ -52,7 +51,6 @@ pub fun session_config() h3.Config {
     var configured: h3.Config = h3.config_default();
     configured.max_requests                            = 6;
     configured.max_peer_unidirectional                 = 3;
-    configured.max_pending_release                     = 4;
     configured.frames.max_frame_payload                = 192;
     configured.frames.max_settings                     = 5;
     configured.local.qpack_max_table_capacity          = 128;
@@ -117,8 +115,7 @@ pub fun start_session(session: *Session,
     driver: *qt.Driver[loopback.Core], clock: *u64,
     role: h3.Role, configured: h3.Config) bool {
     val storage: h3.Storage = h3.Storage{
-        source:          ?session.source, account: ?session.account,
-        pending_release: ?session.pending[0], pending_release_capacity: 4,
+        source: ?session.source, account: ?session.account,
     };
     val transport: h3.Transport[adapter.Adapter] = adapter.bind(
         ?session.io, driver, clock);

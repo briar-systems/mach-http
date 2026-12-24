@@ -230,7 +230,6 @@ pub rec Config {
     messages:                message.Limits;
     max_requests:            usize;
     max_peer_unidirectional: usize;
-    max_pending_release:     usize;
     read_bytes:              usize;
     output_bytes:            usize;
     critical_bytes:          usize;
@@ -287,14 +286,11 @@ pub rec TableMemory { chunks: [5]buffers.Chunk; held: bool; }
 # one open-addressed slot of the stream id index
 pub rec StreamIndexEntry { id: u64; slot: usize; }
 
-# source:          the buffer source, which must outlive the engine
-# account:         the connection's open account on `source`, which must outlive the engine
-# pending_release: room for `Config.max_pending_release` handles whose release the transport owes
+# source:  the buffer source, which must outlive the engine
+# account: the connection's open account on `source`, which must outlive the engine
 pub rec Storage {
-    source:                   *buffers.Source;
-    account:                  *buffers.Account;
-    pending_release:          *StreamHandle;
-    pending_release_capacity: usize;
+    source:  *buffers.Source;
+    account: *buffers.Account;
 }
 
 pub def HeaderBlock: section.Block;
@@ -437,9 +433,10 @@ pub rec Engine[T] {
     output_streams:             usize;
     peer_decoder:               usize;
     slot_visits:                usize;
-    pending_release:            *StreamHandle;
-    pending_release_capacity:   usize;
-    pending_release_count:      usize;
+    releasing_head:             usize;
+    releasing_count:            usize;
+    rejected:                   [REJECTED_STREAMS]StreamHandle;
+    rejected_count:             usize;
     active_requests:            usize;
     active_peer_unidirectional: usize;
     next_generation:            u64;
@@ -506,6 +503,10 @@ val ROOM_REFUSED: Room = 3;
 val READY_BUDGET:   usize = 64;
 val SERVICE_BUDGET: usize = 64;
 
+# rejected streams the transport can be settling at once. each leaves within a
+# round trip, and a request beyond these waits unread for one to
+val REJECTED_STREAMS: usize = 8;
+
 pub fun settings_default() Settings {
     ret Settings{qpack_max_table_capacity: 4096,
         max_field_section_size:  32768, qpack_blocked_streams: 16,
@@ -523,7 +524,7 @@ pub fun config_default() Config {
     ret Config{local: local, frames: frame.limits_default(),
         inbound_qpack:           inbound, outbound_qpack: outbound,
         messages:                message.limits_default(), max_requests: 100,
-        max_peer_unidirectional: 32, max_pending_release: 32,
+        max_peer_unidirectional: 32,
         read_bytes:              16384,
         output_bytes:            outbound.max_encoded_section_bytes + 16,
         critical_bytes:          4096,
@@ -573,7 +574,6 @@ fun config_valid(configured: Config) bool {
         && configured.output_bytes - 16 >= configured.outbound_qpack.max_encoded_section_bytes
         && configured.inbound_qpack.max_field_count <= (-1)::usize / $size_of(field.Field)
         && configured.outbound_qpack.max_field_count <= (-1)::usize / $size_of(u64)
-        && configured.max_pending_release != 0
         && configured.frames.max_frame_payload != 0
         && configured.frames.max_settings >= 5
         && configured.frames.max_settings <= (-1)::usize / $size_of(frame.Setting)
@@ -598,9 +598,7 @@ fun config_valid(configured: Config) bool {
 # the caller storage a valid config needs
 fun storage_valid(configured: Config, storage: *Storage) bool {
     ret storage != nil
-        && storage.source != nil && storage.account != nil && storage.account.open
-        && storage.pending_release != nil
-        && storage.pending_release_capacity >= configured.max_pending_release;
+        && storage.source != nil && storage.account != nil && storage.account.open;
 }
 
 # the size of each request buffer, in StreamMemory order: read, encoded,
@@ -1537,8 +1535,8 @@ fun allocate_stream[T](engine: *Engine[T], value: StreamHandle,
 
 # returns a slot and its buffers. a still-queued slot stays queued and is
 # skipped when popped, or serviced as its successor if reused first.
-fun free_stream[T](engine: *Engine[T], stream: *Stream) {
-    if (!stream.live) { ret; }
+# takes a stream out of every list and gives its buffers back, but not its record
+fun clear_stream[T](engine: *Engine[T], stream: *Stream) {
     index_remove[T](engine, stream);
     blocked_unlink[T](engine, stream);
     exchange_unlink[T](engine, stream);
@@ -1549,7 +1547,6 @@ fun free_stream[T](engine: *Engine[T], stream: *Stream) {
     }
     release_stream_memory[T](engine, stream);
     reset_stream(stream, unbound_memory());
-    give_slot[T](engine, stream);
 }
 
 fun stream_terminal(stream: *Stream) bool {
@@ -1702,9 +1699,9 @@ pub fun init[T](engine: *Engine[T], role: Role, transport: Transport[T],
     engine.output_streams             = 0;
     engine.peer_decoder               = NO_SLOT;
     engine.slot_visits                = 0;
-    engine.pending_release            = storage.pending_release;
-    engine.pending_release_capacity   = configured.max_pending_release;
-    engine.pending_release_count      = 0;
+    engine.releasing_head             = NO_SLOT;
+    engine.releasing_count            = 0;
+    engine.rejected_count             = 0;
     engine.active_requests            = 0;
     engine.active_peer_unidirectional = 0;
     engine.next_generation            = 1;
@@ -2002,64 +1999,57 @@ fun stream_failure[T](engine: *Engine[T], stream: *Stream, code: u64) Event {
     ret result;
 }
 
-val RELEASE_DONE:   u8 = 1;
-val RELEASE_PARKED: u8 = 2;
-val RELEASE_FULL:   u8 = 3;
-val RELEASE_FAILED: u8 = 4;
-
-# how a stream release went, with the transport's answer when it failed
-rec Release { outcome: u8; refusal: TransportOperation; }
-
-fun release_result(outcome: u8) Release {
-    ret Release{outcome: outcome, refusal: answer(TRANSPORT_OK, 0)};
-}
-
-fun release_failed(refusal: TransportOperation) Release {
-    ret Release{outcome: RELEASE_FAILED, refusal: refusal};
-}
-
-fun park_release[T](engine: *Engine[T], value: StreamHandle) Release {
-    if (engine.pending_release_count >= engine.pending_release_capacity) {
-        ret release_result(RELEASE_FULL);
-    }
-    engine.pending_release[engine.pending_release_count] = value;
-    engine.pending_release_count                         = engine.pending_release_count + 1;
-    ret release_result(RELEASE_PARKED);
-}
-
-# a cancelled stream is not settled until the peer has acknowledged the reset
-# and stop, so a blocked release is retried rather than failing the connection
-fun release_or_park[T](engine: *Engine[T], value: StreamHandle) Release {
+# ends a cleared record's claim on its transport stream. the transport keeps a
+# stream until the peer acknowledged its end, so a blocked release leaves the
+# record on the releasing list for `settle_releases`
+fun release_handle[T](engine: *Engine[T], stream: *Stream,
+    value: StreamHandle) TransportOperation {
     val released: TransportOperation = engine.transport.release(
         engine.transport.context, value);
-    if (released.status == TRANSPORT_OK)      { ret release_result(RELEASE_DONE); }
-    if (released.status != TRANSPORT_BLOCKED) { ret release_failed(released); }
-    ret park_release[T](engine, value);
+    if (released.status != TRANSPORT_BLOCKED) {
+        give_slot[T](engine, stream);
+        ret released;
+    }
+    stream.transport_stream = value;
+    stream.next_free        = engine.releasing_head;
+    engine.releasing_head   = stream.slot;
+    engine.releasing_count  = engine.releasing_count + 1;
+    ret answer(TRANSPORT_OK, 0);
 }
 
-fun release_outcome[T](engine: *Engine[T], released: Release) Event {
-    if (released.outcome == RELEASE_FULL) {
-        ret fail_connection[T](engine, ERROR_LIMIT, H3_EXCESSIVE_LOAD);
+# gives back what the stream borrowed, and its record once the transport settles
+fun end_stream[T](engine: *Engine[T], stream: *Stream) TransportOperation {
+    val value: StreamHandle = stream.transport_stream;
+    if (!stream.local && unidirectional(value.id) && engine.active_peer_unidirectional != 0) {
+        engine.active_peer_unidirectional = engine.active_peer_unidirectional - 1;
     }
-    if (released.outcome == RELEASE_FAILED) {
-        ret transport_failure[T](engine, released.refusal);
-    }
-    ret base_event[T](engine, EVENT_NONE);
+    clear_stream[T](engine, stream);
+    ret release_handle[T](engine, stream, value);
 }
 
-fun drain_releases[T](engine: *Engine[T]) Event {
-    var i: usize = 0;
-    for (i < engine.pending_release_count) {
+fun settle_releases[T](engine: *Engine[T]) Event {
+    var link: *usize = ?engine.releasing_head;
+    for (@link != NO_SLOT) {
+        val stream:   *Stream            = slot_stream[T](engine, @link);
         val released: TransportOperation = engine.transport.release(
-            engine.transport.context, engine.pending_release[i]);
-        if (released.status == TRANSPORT_BLOCKED) { i = i + 1; }
-        or (released.status != TRANSPORT_OK) {
-            ret transport_failure[T](engine, released);
-        }
+            engine.transport.context, stream.transport_stream);
+        if (released.status == TRANSPORT_BLOCKED) { link = ?stream.next_free; }
+        or (released.status != TRANSPORT_OK)      { ret transport_failure[T](engine, released); }
         or {
-            engine.pending_release_count = engine.pending_release_count - 1;
-            engine.pending_release[i]    =
-                engine.pending_release[engine.pending_release_count];
+            @link                  = stream.next_free;
+            engine.releasing_count = engine.releasing_count - 1;
+            give_slot[T](engine, stream);
+        }
+    }
+    var i: usize = 0;
+    for (i < engine.rejected_count) {
+        val released: TransportOperation = engine.transport.release(
+            engine.transport.context, engine.rejected[i]);
+        if (released.status == TRANSPORT_BLOCKED) { i = i + 1; }
+        or (released.status != TRANSPORT_OK)      { ret transport_failure[T](engine, released); }
+        or {
+            engine.rejected_count = engine.rejected_count - 1;
+            engine.rejected[i]    = engine.rejected[engine.rejected_count];
         }
     }
     ret base_event[T](engine, EVENT_NONE);
@@ -2295,31 +2285,42 @@ fun accepted_shape[T](engine: *Engine[T], opened: TransportOpen) bool {
         && stream_for[T](engine, opened.stream.id) == nil;
 }
 
-# keeps an accepted stream unread in the transport until the source has memory
-# to place it, accepting nothing else
+# keeps an accepted stream unread in the transport until there is room to place
+# it, accepting nothing else
 fun park_peer[T](engine: *Engine[T], value: StreamHandle) Event {
-    engine.parked_stream  = value;
-    engine.accept_parked  = true;
-    engine.memory_refused = true;
+    engine.parked_stream = value;
+    engine.accept_parked = true;
     ret base_event[T](engine, EVENT_NONE);
 }
 
+fun cancel_handle[T](engine: *Engine[T], value: StreamHandle, code: u64) TransportOperation {
+    val receive: TransportOperation = engine.transport.cancel_receive(
+        engine.transport.context, value, code);
+    val send: TransportOperation = engine.transport.cancel_send(
+        engine.transport.context, value, code);
+    ret refused(receive, send);
+}
+
+# a rejection takes no stream record, so it needs no memory
 fun reject_request[T](engine: *Engine[T], value: StreamHandle) Event {
+    if (engine.rejected_count == REJECTED_STREAMS) { ret park_peer[T](engine, value); }
     val room: Room = queue_cancel[T](engine, value.id);
     if (room == ROOM_FULL) {
         ret fail_connection[T](engine, ERROR_LIMIT, H3_EXCESSIVE_LOAD);
     }
-    if (room == ROOM_REFUSED) { ret park_peer[T](engine, value); }
-    val receive: TransportOperation = engine.transport.cancel_receive(
-        engine.transport.context, value, H3_REQUEST_REJECTED);
-    val send: TransportOperation = engine.transport.cancel_send(
-        engine.transport.context, value, H3_REQUEST_REJECTED);
-    if (receive.status != TRANSPORT_OK || send.status != TRANSPORT_OK) {
-        ret transport_failure[T](engine, refused(receive, send));
+    if (room == ROOM_REFUSED) {
+        engine.memory_refused = true;
+        ret park_peer[T](engine, value);
     }
-    val outcome: Event = release_outcome[T](engine,
-        release_or_park[T](engine, value));
-    if (outcome.kind != EVENT_NONE) { ret outcome; }
+    var ended: TransportOperation = cancel_handle[T](engine, value, H3_REQUEST_REJECTED);
+    if (ended.status == TRANSPORT_OK) {
+        ended = engine.transport.release(engine.transport.context, value);
+    }
+    if (ended.status == TRANSPORT_BLOCKED) {
+        engine.rejected[engine.rejected_count] = value;
+        engine.rejected_count                  = engine.rejected_count + 1;
+    }
+    or (ended.status != TRANSPORT_OK) { ret transport_failure[T](engine, ended); }
     var result: Event = base_event[T](engine, EVENT_STREAM_ERROR);
     result.stream_id = value.id;
     result.code      = H3_REQUEST_REJECTED;
@@ -2336,6 +2337,7 @@ fun place_unidirectional[T](engine: *Engine[T], value: StreamHandle) Event {
         ret fail_connection[T](engine, ERROR_LIMIT, H3_EXCESSIVE_LOAD);
     }
     if (engine.free_head == NO_SLOT && !grow_streams[T](engine, true)) {
+        engine.memory_refused = true;
         ret park_peer[T](engine, value);
     }
     val incoming: *Stream = allocate_stream[T](engine, value, false, STREAM_UNKNOWN);
@@ -2393,15 +2395,17 @@ fun accept_peer[T](engine: *Engine[T]) Event {
     ret place_peer[T](engine, opened.stream);
 }
 
-fun discard_opened[T](engine: *Engine[T], opened: StreamHandle, code: u64) Release {
-    val send: TransportOperation = engine.transport.cancel_send(
-        engine.transport.context, opened, code);
-    val receive: TransportOperation = engine.transport.cancel_receive(
-        engine.transport.context, opened, code);
-    if (send.status != TRANSPORT_OK || receive.status != TRANSPORT_OK) {
-        ret release_failed(refused(send, receive));
+# abandons a request whose transport stream just opened
+fun abandon_open[T](engine: *Engine[T], stream: *Stream, value: StreamHandle) u64 {
+    val cancelled: TransportOperation = cancel_handle[T](engine, value, H3_REQUEST_CANCELLED);
+    if (cancelled.status != TRANSPORT_OK) {
+        give_slot[T](engine, stream);
+        transport_failure[T](engine, cancelled);
+        ret NO_STREAM;
     }
-    ret release_or_park[T](engine, opened);
+    val released: TransportOperation = release_handle[T](engine, stream, value);
+    if (released.status != TRANSPORT_OK) { transport_failure[T](engine, released); }
+    ret NO_STREAM;
 }
 
 pub fun open_request[T](engine: *Engine[T], bound: *exchange.Exchange) u64 {
@@ -2431,27 +2435,21 @@ pub fun open_request[T](engine: *Engine[T], bound: *exchange.Exchange) u64 {
         ret NO_STREAM;
     }
     if (!stream_admissible[T](engine, opened.stream)) {
-        unprepare_stream[T](engine, prepared);
-        release_outcome[T](engine,
-            discard_opened[T](engine, opened.stream, H3_REQUEST_CANCELLED));
-        ret NO_STREAM;
+        clear_stream[T](engine, prepared);
+        ret abandon_open[T](engine, prepared, opened.stream);
     }
     val stream: *Stream = start_stream[T](engine, prepared, opened.stream,
         true, STREAM_REQUEST);
     if (!frame.parser_init(?stream.parser, frame.KIND_REQUEST, nil, 0,
         engine.configured.frames)) {
         mark_closed[T](engine, stream);
-        free_stream[T](engine, stream);
-        release_outcome[T](engine,
-            discard_opened[T](engine, opened.stream, H3_REQUEST_CANCELLED));
-        ret NO_STREAM;
+        clear_stream[T](engine, stream);
+        ret abandon_open[T](engine, stream, opened.stream);
     }
     if (bound != nil && !bind_exchange[T](engine, opened.stream.id, bound)) {
         mark_closed[T](engine, stream);
-        free_stream[T](engine, stream);
-        release_outcome[T](engine,
-            discard_opened[T](engine, opened.stream, H3_REQUEST_CANCELLED));
-        ret NO_STREAM;
+        clear_stream[T](engine, stream);
+        ret abandon_open[T](engine, stream, opened.stream);
     }
     ret opened.stream.id;
 }
@@ -3119,13 +3117,8 @@ fun handle_fin[T](engine: *Engine[T], stream: *Stream) Event {
     }
     if (stream.kind == STREAM_IGNORED) {
         mark_closed[T](engine, stream);
-        val outcome: Event = release_outcome[T](engine,
-            release_or_park[T](engine, stream.transport_stream));
-        if (outcome.kind != EVENT_NONE) { ret outcome; }
-        free_stream[T](engine, stream);
-        if (engine.active_peer_unidirectional != 0) {
-            engine.active_peer_unidirectional = engine.active_peer_unidirectional - 1;
-        }
+        val ended: TransportOperation = end_stream[T](engine, stream);
+        if (ended.status != TRANSPORT_OK) { ret transport_failure[T](engine, ended); }
         ret base_event[T](engine, EVENT_NONE);
     }
     if (!stream.final_headers_received || stream.qpack_blocked
@@ -3375,7 +3368,7 @@ pub fun process[T](engine: *Engine[T]) Event {
     }
     retry_starved[T](engine);
     queue_increment[T](engine);
-    val drained: Event = drain_releases[T](engine);
+    val drained: Event = settle_releases[T](engine);
     if (drained.kind != EVENT_NONE) { ret drained; }
     val output: Event = progress_critical_output[T](engine);
     if (output.kind == EVENT_ERROR || output.kind == EVENT_CANCELLED) { ret output; }
@@ -3422,9 +3415,9 @@ pub fun release_event[T](engine: *Engine[T], id: u64, generation: u64) bool {
     ret true;
 }
 
-# ends a closed stream and gives its record and buffers back. the transport may
-# still wait for the peer to acknowledge it, which `process` then settles, so
-# this is false for that only when `max_pending_release` handles already wait
+# ends a closed stream and gives its buffers back. its record follows when the
+# transport settles the stream, which `process` sees to: at once, or when the
+# peer has acknowledged it
 pub fun release_stream[T](engine: *Engine[T], id: u64, generation: u64) bool {
     val stream: *Stream = stream_for[T](engine, id);
     if (stream == nil || stream.generation != generation || !stream_terminal(stream)
@@ -3433,13 +3426,8 @@ pub fun release_stream[T](engine: *Engine[T], id: u64, generation: u64) bool {
         && stream.exchange.state != exchange.CANCELLED_STATE
         && stream.exchange.state != exchange.TIMED_OUT_STATE
         && stream.exchange.state != exchange.FAILED_STATE)) { ret false; }
-    val released: Release = release_or_park[T](engine, stream.transport_stream);
-    if (released.outcome != RELEASE_DONE && released.outcome != RELEASE_PARKED) { ret false; }
-    if (!stream.local && unidirectional(stream.transport_stream.id)
-        && engine.active_peer_unidirectional != 0) {
-        engine.active_peer_unidirectional = engine.active_peer_unidirectional - 1;
-    }
-    free_stream[T](engine, stream);
+    val ended: TransportOperation = end_stream[T](engine, stream);
+    if (ended.status != TRANSPORT_OK) { transport_failure[T](engine, ended); }
     ret true;
 }
 
@@ -3467,7 +3455,7 @@ fun release_all[T](engine: *Engine[T]) {
 # state `init` accepts, so caller-owned storage can carry a second connection.
 # zeroing is deliberate: the guards on both QPACK tables, the inbound and
 # outbound section sets, and the critical-stream record all live inside this
-# record, as does the pending-release count, and a field added later must not
+# record, as do the streams still settling, and a field added later must not
 # silently survive a reuse.
 #
 # the peer's control and QPACK streams stay live for the whole connection and
@@ -3478,7 +3466,8 @@ pub fun destroy[T](engine: *Engine[T]) bool {
     if (engine == nil || !engine.initialized) { ret false; }
     # the transport close reclaims every handle whose release is still owed
     if (engine.active_requests != 0
-        || (engine.state != CLOSED && engine.pending_release_count != 0)) {
+        || (engine.state != CLOSED
+        && (engine.releasing_count != 0 || engine.rejected_count != 0))) {
         ret false;
     }
     var i: usize = 0;
@@ -4079,7 +4068,6 @@ rec Fixture {
     pool:        buffers.Pool;
     source:      buffers.Source;
     account:     buffers.Account;
-    pending:     [4]StreamHandle;
     engine:      Engine[TestTransport];
 }
 
@@ -4088,7 +4076,6 @@ fun test_config() Config {
     var configured: Config = config_default();
     configured.max_requests                            = 3;
     configured.max_peer_unidirectional                 = 3;
-    configured.max_pending_release                     = 4;
     configured.frames.max_frame_payload                = 256;
     configured.frames.max_settings                     = 5;
     configured.local.qpack_max_table_capacity          = 128;
@@ -4204,8 +4191,7 @@ fun start_engine(fixture: *Fixture, role: Role, configured: Config) bool {
         release:     test_release, close: test_close
     };
     val storage: Storage = Storage{
-        source:          ?fixture.source, account: ?fixture.account,
-        pending_release: ?fixture.pending[0], pending_release_capacity: 4,
+        source: ?fixture.source, account: ?fixture.account,
     };
     ret init[TestTransport](?fixture.engine, role, transport, ?fixture.scope, storage, configured);
 }
@@ -4464,7 +4450,7 @@ test destroy__recycles_storage_for_second_connection {
         || fixture.engine.outbound_sections.valid
         || fixture.engine.critical.initialized
         || fixture.engine.inbound_table.insert_count != 0
-        || fixture.engine.pending_release_count != 0) { ret 8; }
+        || fixture.engine.releasing_count != 0) { ret 8; }
     if (destroy[TestTransport](?fixture.engine)) { ret 9; }
     reset_io(?fixture, SERVER);
     if (!start_engine(?fixture, SERVER, test_config())) { ret 10; }
@@ -4970,15 +4956,15 @@ test admission__overflow_rejected_without_closing {
     if (rejected.stream_id != 4 || rejected.code != H3_REQUEST_REJECTED
         || found == nil || !found.send_cancelled || !found.receive_cancelled
         || fixture.io.close_calls != 0 || fixture.engine.state != OPEN) { ret 4; }
-    if (fixture.engine.pending_release_count != 1 || found.released) { ret 5; }
+    if (fixture.engine.rejected_count != 1 || found.released) { ret 5; }
     found.reset_acked = true;
     found.stop_acked  = true;
     var settled: usize = 0;
-    for (settled < 16 && fixture.engine.pending_release_count != 0) {
+    for (settled < 16 && fixture.engine.rejected_count != 0) {
         process[TestTransport](?fixture.engine);
         settled = settled + 1;
     }
-    if (fixture.engine.pending_release_count != 0 || !found.released
+    if (fixture.engine.rejected_count != 0 || !found.released
         || fixture.io.close_calls != 0 || fixture.engine.state != OPEN) { ret 6; }
     ret 0;
 }
@@ -4999,7 +4985,7 @@ test unidirectional__unknown_stream_released {
     }
     if (!wire.released || wire.credited != 2) { ret 3; }
     if (fixture.engine.active_peer_unidirectional != 1
-        || fixture.engine.pending_release_count != 0
+        || fixture.engine.releasing_count != 0
         || fixture.engine.state != OPEN || fixture.io.close_calls != 0) { ret 4; }
     ret 0;
 }
@@ -5013,7 +4999,7 @@ test open_request__refused_binding_releases {
     if (open_request[TestTransport](?fixture.engine, ?storage.exchange) != NO_STREAM
         || stream_for[TestTransport](?fixture.engine, 0) != nil) { ret 3; }
     if (fixture.engine.state != OPEN || fixture.io.close_calls != 0
-        || fixture.engine.pending_release_count != 1) { ret 4; }
+        || fixture.engine.releasing_count != 1) { ret 4; }
     var i:     usize     = 0;
     var found: *TestWire = nil;
     for (i < fixture.io.capacity) {
@@ -5027,47 +5013,80 @@ test open_request__refused_binding_releases {
     found.reset_acked = true;
     found.stop_acked  = true;
     var settled: usize = 0;
-    for (settled < 16 && fixture.engine.pending_release_count != 0) {
+    for (settled < 16 && fixture.engine.releasing_count != 0) {
         process[TestTransport](?fixture.engine);
         settled = settled + 1;
     }
-    if (fixture.engine.pending_release_count != 0 || !found.released
+    if (fixture.engine.releasing_count != 0 || !found.released
         || fixture.engine.state != OPEN || fixture.io.close_calls != 0) { ret 6; }
     ret 0;
 }
 
-test pending_release__exhaustion_is_excessive_load {
+#[testing]
+fun wire_for(fixture: *Fixture, id: u64) *TestWire {
+    var i: usize = 0;
+    for (i < fixture.io.capacity) {
+        if (fixture.wires[i].live && fixture.wires[i].handle.id == id) { ret ?fixture.wires[i]; }
+        i = i + 1;
+    }
+    ret nil;
+}
+
+# more rejections than can settle at once wait unread, and none of
+# them costs the connection or the request it serves
+test rejected__burst_keeps_connection {
     var configured: Config = test_config();
-    configured.max_requests        = 1;
-    configured.max_pending_release = 1;
+    configured.max_requests = 1;
     var fixture: Fixture;
     if (!make_fixture(?fixture, SERVER, configured)
         || server_handshake(?fixture).kind != EVENT_SETTINGS) { ret 1; }
-    var admitted:        [16]u8;
-    var second:          [16]u8;
-    var third:           [16]u8;
-    val admitted_length: usize = static_request(?admitted[0], 16);
-    val second_length:   usize = static_request(?second[0], 16);
-    val third_length:    usize = static_request(?third[0], 16);
-    if (peer_stream(?fixture, 0, ?admitted[0], admitted_length, false) == nil) {
-        ret 2;
-    }
+    var bytes:  [16]u8;
+    val length: usize = static_request(?bytes[0], 16);
+    if (peer_stream(?fixture, 0, ?bytes[0], length, false) == nil) { ret 2; }
     val first:   Event = drive(?fixture, EVENT_REQUEST_HEADERS, 32);
     var storage: ExchangeMemory;
     if (!make_exchange(?storage, first.generation, 0)
         || !bind_exchange[TestTransport](?fixture.engine, 0, ?storage.exchange)
-        || !release_event[TestTransport](?fixture.engine, 0, first.generation)
-        || peer_stream(?fixture, 4, ?second[0], second_length, false) == nil) {
-        ret 3;
+        || !release_event[TestTransport](?fixture.engine, 0, first.generation)) { ret 3; }
+    val burst: usize = 2 * REJECTED_STREAMS;
+    var i:     usize = 1;
+    for (i <= burst) {
+        if (peer_stream(?fixture, i::u64 * 4, ?bytes[0], length, false) == nil) { ret 4; }
+        i = i + 1;
     }
-    if (drive(?fixture, EVENT_STREAM_ERROR, 16).code != H3_REQUEST_REJECTED
-        || fixture.engine.pending_release_count != 1) { ret 4; }
-    if (peer_stream(?fixture, 8, ?third[0], third_length, false) == nil) { ret 5; }
-    val exhausted: Event = drive(?fixture, EVENT_ERROR, 32);
-    if (exhausted.code != H3_EXCESSIVE_LOAD
-        || fixture.engine.error != ERROR_LIMIT
-        || fixture.io.close_code != H3_EXCESSIVE_LOAD
-        || fixture.engine.state != FAILED) { ret 6; }
+    var rejected: usize = 0;
+    var turn:     usize = 0;
+    for (turn < 200 && rejected < burst) {
+        val result: Event = process[TestTransport](?fixture.engine);
+        if (result.kind == EVENT_ERROR) { ret 5; }
+        if (result.kind == EVENT_STREAM_ERROR) {
+            if (result.code != H3_REQUEST_REJECTED) { ret 6; }
+            rejected = rejected + 1;
+        }
+        # the peer acknowledges only once the room ran out
+        if (turn == 100) {
+            if (rejected >= burst || rejected < REJECTED_STREAMS
+                || fixture.engine.rejected_count != rejected) { ret 7; }
+        }
+        if (turn >= 100) {
+            i = 1;
+            for (i <= burst) {
+                val wire: *TestWire = wire_for(?fixture, i::u64 * 4);
+                if (wire != nil && wire.send_cancelled) {
+                    wire.reset_acked = true;
+                    wire.stop_acked  = true;
+                }
+                i = i + 1;
+            }
+        }
+        turn = turn + 1;
+    }
+    process[TestTransport](?fixture.engine);
+    process[TestTransport](?fixture.engine);
+    if (rejected != burst || fixture.engine.rejected_count != 0
+        || fixture.engine.state != OPEN || fixture.io.close_calls != 0) { ret 8; }
+    val served: *Stream = stream_for[TestTransport](?fixture.engine, 0);
+    if (served == nil || served.state != STREAM_OPEN) { ret 9; }
     ret 0;
 }
 
@@ -5447,11 +5466,11 @@ test release_stream__unacknowledged_settles_in_process {
         || stream_for[TestTransport](?fixture.engine, 0) != nil
         || fixture.account.used[0] != 0 || wire.released) { ret 3; }
     process[TestTransport](?fixture.engine);
-    if (wire.released || fixture.engine.pending_release_count != 1) { ret 4; }
+    if (wire.released || fixture.engine.releasing_count != 1) { ret 4; }
     wire.reset_acked = true;
     wire.stop_acked  = true;
     process[TestTransport](?fixture.engine);
-    if (!wire.released || fixture.engine.pending_release_count != 0) { ret 5; }
+    if (!wire.released || fixture.engine.releasing_count != 0) { ret 5; }
     ret 0;
 }
 
@@ -6221,7 +6240,7 @@ test destroy__with_releases_still_owed {
         || peer_stream(?fixture, 4, ?second_bytes[0], second_length, false) == nil
         || drive(?fixture, EVENT_STREAM_ERROR, 16).kind != EVENT_STREAM_ERROR) { ret 2; }
     # the peer never acknowledges the rejection, so its release stays owed
-    if (fixture.engine.pending_release_count != 1
+    if (fixture.engine.rejected_count != 1
         || !cancel_connection[TestTransport](?fixture.engine)
         || fixture.engine.active_requests != 0
         || destroy[TestTransport](?fixture.engine)) { ret 3; }
