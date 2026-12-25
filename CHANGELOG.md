@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Removed
+
+- `http.client` and its modules `client`, `dns`, `memory`, `policy`, `pool` and `url` (#291). Programs that make requests use mach-fetch, which drives the protocol engines. The engines' client role stays.
+
 ## [0.30.4] - 2026-12-24
 
 ### Added
