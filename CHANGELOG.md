@@ -11,6 +11,7 @@
 - **Breaking.** `h2.connection` and `h3.connection` lose `NO_SLOT`, `StreamIndexEntry` and, in HTTP/2, `StreamLink` and `StreamList`, and the fields of `Stream` and `Engine` that held them. An engine stays in place from `init` to `destroy`. #292
 - **Breaking.** `h1.connection` and `h2.connection` no longer end a connection for its age unless `total_timeout_ns` says so. Both defaulted to 300 seconds, however busy the connection. #174
 - `h2.connection` takes 0 for `request_timeout_ns`, `write_timeout_ns` and `total_timeout_ns` as no limit, as `h1.connection` does. #174
+- **Breaking.** `h1.connection.Engine.memory_blocked` is `Engine.refused`, which keeps the refusals of the read buffer, the write buffer and the slot set apart, and the function `memory_blocked` says whether there is any. One flag for all three was cleared by whichever was granted last, so a request that waited for memory could count as a slow client. #164
 
 ### Fixed
 

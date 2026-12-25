@@ -218,6 +218,19 @@ pub rec Offer {
     error:    Error;
 }
 
+# which of the buffers the engine asks for were refused when it last asked. each stays
+# until the engine asks for that one again, so a write buffer says nothing of a request
+# that waits to be read
+# ---
+# read:  the read buffer, so what the peer sent stays in the transport
+# write: the write buffer, so output waits
+# slot:  a slot set, so a request stays unread
+pub rec Refused {
+    read:  bool;
+    write: bool;
+    slot:  bool;
+}
+
 pub rec Engine {
     role:               Role;
     state:              State;
@@ -232,7 +245,7 @@ pub rec Engine {
     receiving:          usize;
     source:             *buffers.Source;
     account:            *buffers.Account;
-    memory_blocked:     bool;
+    refused:            Refused;
     read_buffer:        *u8;
     read_capacity:      usize;
     read_chunk:         buffers.Chunk;
@@ -356,17 +369,21 @@ fun granted(got: buffers.Acquired) bool {
     ret sel got.status.ok;
 }
 
+# whether the engine waits for any buffer it was refused
+pub fun memory_blocked(engine: *Engine) bool {
+    if (engine == nil) { ret false; }
+    ret engine.refused.read || engine.refused.write || engine.refused.slot;
+}
+
 # a refusal registers the account, so the host re-drives the connection when the
 # source reports the account ready
 fun acquire_one(engine: *Engine, bytes: usize, chunk: *buffers.Chunk) bool {
     val got: buffers.Acquired = buffers.source_acquire(engine.source, engine.account,
         buffer_request(bytes, engine.configured.connection_lane), true);
     if (!granted(got)) {
-        engine.memory_blocked = true;
         ret false;
     }
-    engine.memory_blocked = false;
-    @chunk                = got.chunk;
+    @chunk = got.chunk;
     ret true;
 }
 
@@ -375,8 +392,9 @@ fun release_one(engine: *Engine, chunk: buffers.Chunk) {
 }
 
 fun acquire_read(engine: *Engine) bool {
-    if (engine.read_held)                                                       { ret true; }
-    if (!acquire_one(engine, engine.configured.read_bytes, ?engine.read_chunk)) { ret false; }
+    if (engine.read_held) { ret true; }
+    engine.refused.read = !acquire_one(engine, engine.configured.read_bytes, ?engine.read_chunk);
+    if (engine.refused.read) { ret false; }
     engine.read_held     = true;
     engine.read_buffer   = engine.read_chunk.data;
     engine.read_capacity = engine.configured.read_bytes;
@@ -395,8 +413,9 @@ fun release_read(engine: *Engine) {
 }
 
 fun acquire_write(engine: *Engine) bool {
-    if (engine.write_held)                                                        { ret true; }
-    if (!acquire_one(engine, engine.configured.write_bytes, ?engine.write_chunk)) { ret false; }
+    if (engine.write_held) { ret true; }
+    engine.refused.write = !acquire_one(engine, engine.configured.write_bytes, ?engine.write_chunk);
+    if (engine.refused.write) { ret false; }
     engine.write_held     = true;
     engine.write_buffer   = engine.write_chunk.data;
     engine.write_capacity = engine.configured.write_bytes;
@@ -426,11 +445,8 @@ fun acquire_slot_memory(engine: *Engine, slot: *Slot) bool {
     };
     val got: buffers.Acquired = buffers.source_acquire_n(engine.source, engine.account,
         ?requests[0], SLOT_BUFFERS, ?slot.memory.chunks[0], true);
-    if (!granted(got)) {
-        engine.memory_blocked = true;
-        ret false;
-    }
-    engine.memory_blocked        = false;
+    engine.refused.slot = !granted(got);
+    if (engine.refused.slot) { ret false; }
     slot.memory.storage          = slot.memory.chunks[0].data;
     slot.memory.storage_capacity = engine.configured.slot_storage_bytes;
     slot.memory.fields           = slot.memory.chunks[1].data::*field.Field;
@@ -532,7 +548,7 @@ pub fun init(engine: *Engine, role: Role, connection_transport: *transport.Trans
     engine.count              = 0;
     engine.next_sequence      = 1;
     engine.receiving          = NO_SLOT;
-    engine.memory_blocked     = false;
+    engine.refused            = Refused{};
     engine.read_buffer        = nil;
     engine.read_capacity      = 0;
     engine.read_held          = false;
@@ -597,7 +613,7 @@ fun tail_index(engine: *Engine) usize {
 }
 
 fun start_slot(engine: *Engine, index: usize, now: time.Instant) *Slot {
-    engine.memory_blocked = false;
+    engine.refused.slot = false;
     if (engine.next_sequence == 0) { ret nil; }
     val slot: *Slot = ?engine.slots[index];
     reset_slot(engine, slot);
@@ -1437,7 +1453,7 @@ pub fun process(engine: *Engine, now: time.Instant) Event {
             if (index == NO_SLOT) {
                 if (engine.count >= engine.capacity) { ret empty_event(engine, EVENT_SATURATED); }
                 # the request stays unread in the buffer until memory frees
-                if (engine.memory_blocked) { ret empty_event(engine, EVENT_MEMORY_BLOCKED); }
+                if (engine.refused.slot) { ret empty_event(engine, EVENT_MEMORY_BLOCKED); }
                 ret fail(engine, ERROR_STATE);
             }
         }
@@ -2812,6 +2828,59 @@ test memory__refused_slot_leaves_the_request_unread {
     ret 0;
 }
 
+test memory__each_refusal_lasts_until_its_own_request_is_met {
+    var fixture: Fixture;
+    val now:     time.Instant = test_now(100);
+    if (!make_fixture(?fixture, SERVER, 2)) { ret 1; }
+    fixture.account.budgets[0] = slot_set_bytes();
+    val wire:  str   = "GET /1 HTTP/1.1\r\nHost: x\r\n\r\nGET /2 HTTP/1.1\r\nHost: x\r\n\r\n";
+    val first: Event = complete_read(?fixture, wire, false, now);
+    if (first.kind != EVENT_REQUEST_HEADERS || first.slot != 0
+        || process(?fixture.engine, now).kind != EVENT_REQUEST_COMPLETE) { ret 2; }
+    # a budget of the connection's own registers no wake
+    if (process(?fixture.engine, now).kind != EVENT_MEMORY_BLOCKED
+        || !fixture.engine.refused.slot || fixture.account.waiting
+        || fixture.account.is_ready) { ret 3; }
+    # the write buffer the first answer takes says nothing of the second request
+    if (!serve_no_content(?fixture, first.slot, now) || fixture.engine.refused.write
+        || !memory_blocked(?fixture.engine)) { ret 4; }
+    if (!release(?fixture.engine, first.slot, now) || fixture.account.used[0] != 0) { ret 5; }
+    val second: Event = process(?fixture.engine, now);
+    if (second.kind != EVENT_REQUEST_HEADERS || second.slot != 1
+        || memory_blocked(?fixture.engine)) { ret 6; }
+    ret 0;
+}
+
+test memory__a_refused_read_goes_on_once_the_write_buffer_is_back {
+    var fixture: Fixture;
+    val now:     time.Instant = test_now(100);
+    if (!make_fixture(?fixture, SERVER, 2)) { ret 1; }
+    val headers: Event = complete_read(?fixture, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", false, now);
+    if (headers.kind != EVENT_REQUEST_HEADERS
+        || process(?fixture.engine, now).kind != EVENT_REQUEST_COMPLETE) { ret 2; }
+    var no_fields: field.Fields = field.init(nil, 0, field.limits(0, 0, 0, 0));
+    if (!prepare_response(?fixture.engine, headers.slot, status.NO_CONTENT,
+        view.view("No Content", 10), ?no_fields, nil, now)
+        || offer(?fixture.engine, headers.slot, nil, 0, true).status != OFFER_OUTPUT
+        || !submit_write(?fixture.engine)) { ret 3; }
+    # consumed input goes back, then the write in flight fills the lane
+    if (!submit_read(?fixture.engine) || fixture.engine.read_held) { ret 4; }
+    fixture.account.budgets[1] = round16(512);
+    var ready: transport.Completion = transport.completed(
+        fixture.io.readable_token, transport.READABLE, 0);
+    if (complete_io(?fixture.engine, ?ready, now).kind != EVENT_MEMORY_BLOCKED
+        || !fixture.engine.refused.read || fixture.account.waiting
+        || fixture.account.is_ready) { ret 5; }
+    if (complete_write(?fixture, fixture.io.write_length, now).kind != EVENT_OUTBOUND_COMPLETE
+        || fixture.engine.write_held || fixture.account.used[1] != 0
+        || !release(?fixture.engine, headers.slot, now)) { ret 6; }
+    # the engine asks again once its host drives it
+    if (!fixture.engine.refused.read
+        || process(?fixture.engine, now).kind != EVENT_NEED_READ
+        || fixture.engine.refused.read || !submit_read(?fixture.engine)) { ret 7; }
+    ret 0;
+}
+
 test memory__exhausted_pool_registers_a_wake_up {
     var fixture: Fixture;
     val now:     time.Instant = test_now(100);
@@ -2834,13 +2903,13 @@ test memory__exhausted_pool_registers_a_wake_up {
         fixture.io.readable_token, transport.READABLE, 0);
     var woken: [4]u64;
     if (complete_io(?fixture.engine, ?ready, now).kind != EVENT_MEMORY_BLOCKED
-        || !fixture.engine.memory_blocked || !fixture.account.waiting
+        || !memory_blocked(?fixture.engine) || !fixture.account.waiting
         || submit_read(?fixture.engine)
         || buffers.source_ready(?fixture.source, ?woken[0], 4) != 0) { ret 5; }
     val returned: buffers.Reason = buffers.source_release(?fixture.source, ?other, parked.chunk);
     if (!(sel returned.none) || buffers.source_ready(?fixture.source, ?woken[0], 4) != 1 || woken[0] != 1) { ret 6; }
     if (process(?fixture.engine, now).kind != EVENT_NEED_READ
-        || fixture.engine.memory_blocked || !submit_read(?fixture.engine)
+        || memory_blocked(?fixture.engine) || !submit_read(?fixture.engine)
         || fixture.io.read_calls != 1) { ret 7; }
     ret 0;
 }
@@ -2892,7 +2961,7 @@ test memory__refusal_never_extends_the_request_wait {
     if (tick(?fixture.engine, at_time(109, 999999999)).kind != EVENT_NONE) { ret 4; }
     val expired: Event = tick(?fixture.engine, test_now(110));
     if (expired.kind != EVENT_TIMED_OUT || expired.error != ERROR_HEADER_TIMEOUT
-        || !fixture.engine.memory_blocked || fixture.engine.count != 0) { ret 5; }
+        || !memory_blocked(?fixture.engine) || fixture.engine.count != 0) { ret 5; }
     ret 0;
 }
 
@@ -2907,7 +2976,7 @@ test memory__refused_read_after_keep_alive_waits_only_the_header_timeout {
     if (process(?fixture.engine, test_now(135)).kind != EVENT_MEMORY_BLOCKED
         || tick(?fixture.engine, test_now(135)).kind != EVENT_NONE) { ret 3; }
     val expired: Event = tick(?fixture.engine, test_now(140));
-    if (expired.error != ERROR_HEADER_TIMEOUT || !fixture.engine.memory_blocked) { ret 4; }
+    if (expired.error != ERROR_HEADER_TIMEOUT || !memory_blocked(?fixture.engine)) { ret 4; }
     ret 0;
 }
 
@@ -3278,7 +3347,7 @@ test prepare_response__a_long_head_borrows_until_it_is_written {
     # one with no memory for it leaves the slot to a shorter one
     fixture.account.budgets[0] = held;
     if (prepare_response(?fixture.engine, headers.slot, status.OK, view.view("OK", 2), ?fields,
-        nil, now) || fixture.engine.memory_blocked
+        nil, now) || memory_blocked(?fixture.engine)
         || fixture.slots[headers.slot].serializer_active) { ret 3; }
     fixture.account.budgets[0] = 1 << 25;
 
