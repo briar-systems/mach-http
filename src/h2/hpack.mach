@@ -762,6 +762,14 @@ fun decoder_add_field(decoder: *Decoder, name: view.View, value: view.View,
     ret ERROR_NONE;
 }
 
+# whether a table size update may be the next one. the first that a block owes
+# signals the smallest limit its encoder was given since the last (RFC 7541
+# section 4.2)
+fun update_settles(decoder: *Decoder, size: u64) bool {
+    ret !decoder.update_required || decoder.update_satisfied
+        || size <= decoder.required_min_bytes::u64;
+}
+
 fun decode_block(decoder: *Decoder) Error {
     var offset: usize = 0;
     for (offset < decoder.encoded_length) {
@@ -772,11 +780,7 @@ fun decode_block(decoder: *Decoder) Error {
             }
             val integer: Integer = decode_integer(decoder.encoded,
                 decoder.encoded_length, offset, 7);
-            if (integer.error != ERROR_NONE) { ret integer.error; }
-            if (decoder.update_required && !decoder.update_satisfied
-                && integer.value > decoder.required_min_bytes::u64) {
-                ret ERROR_TABLE_UPDATE;
-            }
+            if (integer.error != ERROR_NONE)                              { ret integer.error; }
             if (integer.value == 0 || integer.value > ((-1)::usize)::u64) { ret ERROR_INDEX; }
             val source: Entry = shadow_lookup(?decoder.shadow, integer.value::usize);
             if (source.name.len == 0) { ret ERROR_INDEX; }
@@ -794,7 +798,8 @@ fun decode_block(decoder: *Decoder) Error {
             if (decoder.saw_field) { ret ERROR_TABLE_UPDATE; }
             val integer: Integer = decode_integer(decoder.encoded,
                 decoder.encoded_length, offset, 5);
-            if (integer.error != ERROR_NONE) { ret integer.error; }
+            if (integer.error != ERROR_NONE)             { ret integer.error; }
+            if (!update_settles(decoder, integer.value)) { ret ERROR_TABLE_UPDATE; }
             if (integer.value > decoder.limits.max_dynamic_table_bytes::u64
                 || integer.value > ((-1)::usize)::u64
                 || !shadow_set_max(?decoder.shadow, integer.value::usize)) {
@@ -925,7 +930,8 @@ fun drop_block(decoder: *Decoder) Error {
         if ((first & 0xe0) == 0x20) {
             if (decoder.saw_field) { ret ERROR_TABLE_UPDATE; }
             val size: Integer = decode_integer(decoder.encoded, decoder.encoded_length, offset, 5);
-            if (size.error != ERROR_NONE) { ret size.error; }
+            if (size.error != ERROR_NONE)             { ret size.error; }
+            if (!update_settles(decoder, size.value)) { ret ERROR_TABLE_UPDATE; }
             if (size.value > decoder.limits.max_dynamic_table_bytes::u64
                 || !table_set_max(table, size.value::usize)) { ret ERROR_TABLE_LIMIT; }
             decoder.update_satisfied = true;
@@ -1515,6 +1521,16 @@ fun drop_fixture(fixture: *DropFixture, encoded: usize, fields: usize, storage: 
         fields, limits);
 }
 
+# another block over the same table, as it is now
+#[testing]
+fun decoder_begin_again(fixture: *DropFixture) bool {
+    var decoder: Decoder;
+    fixture.decoder = decoder;
+    ret decoder_init(?fixture.decoder, ?fixture.table, ?fixture.encoded[0], 8192,
+        ?fixture.fields[0], 100, ?fixture.storage[0], 8192, ?fixture.pending[0], 100,
+        limits_default());
+}
+
 #[testing]
 fun tables_match(left: *DynamicTable, right: *DynamicTable) bool {
     if (left.count != right.count || left.bytes != right.bytes
@@ -1674,6 +1690,35 @@ test decoder__a_dropped_block_still_has_to_be_valid {
         val result: Decode = decoder_feed(?fixture.decoder, ?block[0], 4, true);
         if (result.status != DECODE_ERROR || result.error != errors[i]) { ret i::i32 * 10 + 2; }
         i = i + 1;
+    }
+    ret 0;
+}
+
+test table_update__the_first_signals_the_smallest_limit {
+    # 256 alone, then 128 and 256, over limits lowered to 128 and raised to 256
+    val high: [4]u8 = [4]u8{0x3f, 0xe1, 0x01, 0x82};
+    val both: [7]u8 = [7]u8{0x3f, 0x61, 0x3f, 0xe1, 0x01, 0x82, 0x82};
+    var pass: i32   = 0;
+    for (pass < 2) {
+        var fixture: DropFixture;
+        if (!drop_fixture(?fixture, 8192, 100, 8192, limits_default())) { ret pass * 10 + 1; }
+        table_set_allowed_max(?fixture.table, 128);
+        table_set_allowed_max(?fixture.table, 256);
+        if (!decoder_begin_again(?fixture) || (pass == 1 && !decoder_drop(?fixture.decoder))) {
+            ret pass * 10 + 2;
+        }
+        val refused: Decode = decoder_feed(?fixture.decoder, ?high[0], 4, true);
+        if (refused.status != DECODE_ERROR || refused.error != ERROR_TABLE_UPDATE) {
+            ret pass * 10 + 3;
+        }
+        if (!decoder_begin_again(?fixture) || (pass == 1 && !decoder_drop(?fixture.decoder))) {
+            ret pass * 10 + 4;
+        }
+        if (decoder_feed(?fixture.decoder, ?both[0], 7, true).error != ERROR_NONE
+            || fixture.table.requires_update || fixture.table.max_bytes != 256) {
+            ret pass * 10 + 5;
+        }
+        pass = pass + 1;
     }
     ret 0;
 }
