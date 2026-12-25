@@ -491,11 +491,24 @@ tokens fail the connection.
 at any time before the connection has failed or closed, also when the peer has sent a
 GOAWAY of its own or has not sent its preface yet.
 `finish_graceful` queues the final GOAWAY with the highest admitted remote stream.
-Existing streams may finish between those frames. `progress_close` submits the
-physical close only after the final GOAWAY, all admitted streams, all header
-continuations, and all queued output have settled. Protocol failure instead flushes
-one error GOAWAY when possible, cancels every bound exchange, and closes after that
-output completes. Output that can never be written is dropped at the failure, so
-the close is not held for it: a server that has not received the client preface
-writes nothing unless it has begun a graceful close, and nothing is written once the connection scope has ended, for
-example after the host cancels it.
+Existing streams may finish between those frames. `progress_close` begins to close
+only after the final GOAWAY, all admitted streams, all header continuations, and all
+queued output have settled.
+
+A server engine then shuts its write side and lingers, as the HTTP/1.1 engine does. A
+peer that is reading a body sends WINDOW_UPDATE frames all the time, and one that meets
+a closed socket resets the connection before the peer has read the rest. So the engine
+reads on and discards until the peer closes, `max_linger_bytes` have come, or the peer
+has sent nothing for `linger_timeout_ns`. A peer that keeps sending is let go after
+`idle_timeout_ns` at the latest. The host calls `progress_close` until the close is
+submitted: it submits the shutdown, each read, and the close. `next_deadline` and `tick`
+include the linger. A shutdown that a peer holds back has `write_timeout_ns`. A
+`linger_timeout_ns` of zero closes at once, as does a client engine, or one whose host
+calls `forgo_linger`.
+
+A protocol failure does not linger. It flushes one error GOAWAY when possible, cancels
+every bound exchange, and closes after that output completes. Output that can never be
+written is dropped at the failure, so the close is not held for it: a server that has
+not received the client preface writes nothing unless it has begun a graceful close, and
+nothing is written once the connection scope has ended, for example after the host
+cancels it.
