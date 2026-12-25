@@ -123,7 +123,12 @@ pub val OFFER_ERROR:   OfferStatus = 5;
 # ---
 # max_drain_bytes:    how much of an unread request body is read to keep the connection
 # max_linger_bytes:   how much input a closing server discards before it closes
-# linger_timeout_ns:  how long a closing server discards input, zero for no linger
+# header_timeout_ns:  a server's wait for a request, and for the rest of its head
+# request_timeout_ns: an exchange, until both its messages are over, 0 for no limit
+# idle_timeout_ns:    a connection between requests
+# write_timeout_ns:   a transport write, 0 for no limit
+# total_timeout_ns:   the connection's whole life, 0 for no limit
+# linger_timeout_ns:  how long a closing server discards input, 0 for no linger
 # read_bytes:         the read buffer, held from readability until its input is consumed
 # write_bytes:        the write buffer, held while output is staged
 # slot_storage_bytes: a slot's request line, fields and trailers as they are on the
@@ -287,7 +292,7 @@ pub fun config_default() Config {
         request_timeout_ns: 30000000000,
         idle_timeout_ns:    60000000000,
         write_timeout_ns:   30000000000,
-        total_timeout_ns:   300000000000,
+        total_timeout_ns:   0,
         linger_timeout_ns:  5000000000,
         read_bytes:         8192,
         write_bytes:        8192,
@@ -1934,6 +1939,7 @@ fun make_pending_body(pending: *PendingBody, generation: u64,
 #[testing]
 fun test_config(pipeline: usize) Config {
     var configured: Config = config_default();
+    configured.total_timeout_ns         = 300000000000;
     configured.max_pipeline             = pipeline;
     configured.max_drain_bytes          = 64;
     configured.parser.max_start_line    = 256;

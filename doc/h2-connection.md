@@ -232,6 +232,10 @@ moment it is armed, and progress never refreshes it.
 | stream request | the stream joins the request list, at `request_timeout_ns` | it leaves the list | the stream alone is reset |
 | stream stall | the stream joins the stall list, at `write_timeout_ns` | it leaves the list | the stream alone is reset |
 
+`request_timeout_ns`, `write_timeout_ns` and `total_timeout_ns` may be zero, which arms
+no such deadline, for a host that bounds its exchanges and connections itself. The
+default sets no total. The header and idle timeouts are always armed.
+
 PING, SETTINGS, WINDOW_UPDATE and PRIORITY frames refresh nothing, so a peer that
 only pings is still idle, or still owes its first request. Buffered bytes do not arm
 the request wait, because an HTTP/2 frame cannot be told apart from a request until

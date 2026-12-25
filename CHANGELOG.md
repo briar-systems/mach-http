@@ -9,6 +9,8 @@
 ### Changed
 
 - **Breaking.** `h2.connection` and `h3.connection` lose `NO_SLOT`, `StreamIndexEntry` and, in HTTP/2, `StreamLink` and `StreamList`, and the fields of `Stream` and `Engine` that held them. An engine stays in place from `init` to `destroy`. #292
+- **Breaking.** `h1.connection` and `h2.connection` no longer end a connection for its age unless `total_timeout_ns` says so. Both defaulted to 300 seconds, however busy the connection. #174
+- `h2.connection` takes 0 for `request_timeout_ns`, `write_timeout_ns` and `total_timeout_ns` as no limit, as `h1.connection` does. #174
 
 ### Fixed
 
