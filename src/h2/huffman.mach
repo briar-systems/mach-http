@@ -13,7 +13,7 @@ use std.types.bool.true;
 use std.types.size.usize;
 
 # what a refused coding returns in place of a length
-val REFUSED: usize = (-1)::usize;
+pub val REFUSED: usize = (-1)::usize;
 
 val EOS: u16 = 256;
 
@@ -177,7 +177,25 @@ pub fun decode(input: *u8, input_length: usize, output: *u8,
     if ((input == nil && input_length != 0) || output == nil) { ret REFUSED; }
     var limit: usize = output_capacity;
     if (limit > max_output) { limit = max_output; }
+    ret walk(true, input, input_length, output, limit);
+}
 
+# the length `input` decodes to, which tells a string that is too long from one
+# that is no valid code
+# ---
+# input:        the encoded string
+# input_length: its length
+# ret:          the decoded length, or REFUSED for an invalid code
+pub fun decoded_length(input: *u8, input_length: usize) usize {
+    if (input == nil && input_length != 0) { ret REFUSED; }
+    ret walk(false, input, input_length, nil, REFUSED);
+}
+
+# ---
+# $store: whether the octets are written to `output`, or only counted
+# limit:  the most octets it may decode to
+# ret:    how many it did, or REFUSED
+fun walk($store: u1, input: *u8, input_length: usize, output: *u8, limit: usize) usize {
     # the next `count` undecoded bits, right-aligned
     var bits:    u64   = 0;
     var count:   u8    = 0;
@@ -203,9 +221,9 @@ pub fun decode(input: *u8, input_length: usize, output: *u8,
         or {
             var g: usize = 0;
             for (window::u64 >= GROUPS[g].end) { g = g + 1; }
-            length = GROUPS[g].length;
-            symbol = LONG[GROUPS[g].start::usize
-                + ((window >> (32 - length)) - GROUPS[g].first)::usize];
+            val group: Group = GROUPS[g];
+            length = group.length;
+            symbol = LONG[group.start::usize + ((window >> (32 - length)) - group.first)::usize];
         }
 
         # no whole code is left, so what remains must be padding
@@ -215,9 +233,9 @@ pub fun decode(input: *u8, input_length: usize, output: *u8,
             ret written;
         }
         if (symbol == EOS || written >= limit) { ret REFUSED; }
-        output[written] = symbol::u8;
-        written         = written + 1;
-        count           = count - length;
+        $if (store)                            { output[written] = symbol::u8; }
+        written = written + 1;
+        count   = count - length;
     }
     ret REFUSED;
 }
