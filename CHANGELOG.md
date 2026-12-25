@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.30.3] - 2026-12-24
+
 ### Changed
 
 - Field names and values are checked eight bytes at a time where the target loads a word at any address (#285). What is accepted does not change. An HTTP/1 serializer checks the fields it was given once less.
