@@ -1633,10 +1633,11 @@ fun decode_section(decoder: *FieldDecoder) Decode {
 
 # whether the section the next bytes belong to uses the dynamic table, so its
 # sections must have memory before they are fed. its first byte is zero exactly
-# when its Required Insert Count is
+# when its Required Insert Count is. a finished section has no more bytes, and
+# its buffer may be gone
 pub fun field_decoder_dynamic(decoder: *FieldDecoder, input: *u8, length: usize) bool {
-    if (decoder == nil || !decoder.initialized) { ret false; }
-    if (decoder.encoded_length != 0)            { ret decoder.encoded[0] != 0; }
+    if (decoder == nil || !decoder.initialized || decoder.finished) { ret false; }
+    if (decoder.encoded_length != 0)                                { ret decoder.encoded[0] != 0; }
     ret input != nil && length != 0 && input[0] != 0;
 }
 

@@ -239,6 +239,10 @@ pub rec Config {
 
 # the buffers a decoding stream holds. a borrowed set is acquired all or nothing
 # and `held` is set; the refused-stream set is caller storage and is never held
+#
+# `fields` and `strings` are where the next block is decoded. a request or response
+# head stays in them until the stream is released, so trailers are given others:
+# `wide` holds the pair of a long head, or the one its trailers took
 pub rec StreamMemory {
     encoded:          *u8;
     encoded_capacity: usize;
@@ -965,6 +969,31 @@ fun acquire_stream_memory(engine: *Engine, stream: *Stream) bool {
     ret true;
 }
 
+# finds the trailers of a stream room beside its head, as much as a head has at
+# first. false when the account has none, and then nothing of them can be kept
+fun trailer_room(engine: *Engine, stream: *Stream) bool {
+    val limits:  hpack.Limits  = first_room(engine.configured);
+    var fields:  buffers.Chunk = stream.memory.chunks[1];
+    var strings: buffers.Chunk = stream.memory.chunks[2];
+
+    # a long head left the stream's first pair, and any other is still in it
+    if (!stream.memory.wide_held) {
+        var requests: [STREAM_BUFFERS]buffers.Request;
+        stream_requests(engine.configured, ?requests[0]);
+        val got: buffers.Acquired = buffers.source_acquire_n(engine.source, engine.account,
+            ?requests[1], 2, ?stream.memory.wide[0], false);
+        if (!granted(got)) { ret false; }
+        stream.memory.wide_held = true;
+        fields                  = stream.memory.wide[0];
+        strings                 = stream.memory.wide[1];
+    }
+    stream.memory.fields          = fields.data::*field.Field;
+    stream.memory.field_capacity  = limits.max_header_count;
+    stream.memory.strings         = strings.data;
+    stream.memory.string_capacity = limits.max_header_list_bytes;
+    ret true;
+}
+
 # gives the block being read the largest buffers it may need. a stream that gets
 # none for its fields has the block dropped, and is refused once it has ended.
 # false when the block itself has nowhere to go, since what is lost of it could
@@ -980,8 +1009,11 @@ fun widen_block(engine: *Engine, stream: *Stream) bool {
         engine.block_held = true;
     }
 
-    # a stream that is refused already keeps no fields
-    if (stream.pending_reset == H2_NO_ERROR && !stream.memory.wide_held) {
+    # trailers get no more room than they had, and a stream that is refused
+    # already keeps no fields
+    val trailers: bool = stream.initial_headers_received;
+    if (trailers) { hpack.decoder_drop(?stream.decoder); }
+    or (stream.pending_reset == H2_NO_ERROR && !stream.memory.wide_held) {
         wide_requests(engine.configured, ?requests[0]);
         val got: buffers.Acquired = buffers.source_acquire_n(engine.source, engine.account,
             ?requests[0], 2, ?stream.memory.wide[0], false);
@@ -997,9 +1029,20 @@ fun widen_block(engine: *Engine, stream: *Stream) bool {
             stream.pending_reset = H2_REFUSED_STREAM;
         }
     }
+
+    # trailers stay where they are, which need not be with the stream
+    var fields:          *field.Field = stream.memory.fields;
+    var field_capacity:  usize        = stream.memory.field_capacity;
+    var strings:         *u8          = stream.memory.strings;
+    var string_capacity: usize        = stream.memory.string_capacity;
+    if (trailers) {
+        fields          = stream.decoder.fields;
+        field_capacity  = stream.decoder.field_capacity;
+        strings         = stream.decoder.storage;
+        string_capacity = stream.decoder.storage_capacity;
+    }
     ret hpack.decoder_widen(?stream.decoder, engine.block_chunks[0].data,
-        limits.max_encoded_block_bytes, stream.memory.fields, stream.memory.field_capacity,
-        stream.memory.strings, stream.memory.string_capacity,
+        limits.max_encoded_block_bytes, fields, field_capacity, strings, string_capacity,
         engine.block_chunks[1].data::*hpack.Entry, limits.max_header_count);
 }
 
@@ -2628,15 +2671,25 @@ fun start_decoder(engine: *Engine, stream: *Stream) bool {
         > engine.configured.local.max_header_list_size::usize) {
         limits.max_header_list_bytes = engine.configured.local.max_header_list_size::usize;
     }
-    var encoded_capacity: usize = stream.memory.encoded_capacity;
+
+    # a block that is dropped may be read into the caller's set, as only one is
+    # read at a time and none of it is kept
+    var memory: StreamMemory = stream.memory;
+    if (stream.initial_headers_received) {
+        if (trailer_room(engine, stream)) { memory = stream.memory; }
+        or {
+            memory               = engine.refused_memory;
+            stream.pending_reset = H2_ENHANCE_YOUR_CALM;
+        }
+    }
+    var encoded_capacity: usize = memory.encoded_capacity;
     if (encoded_capacity > limits.max_encoded_block_bytes) {
         encoded_capacity = limits.max_encoded_block_bytes;
     }
     if (!hpack.decoder_init(?stream.decoder, ?engine.inbound_table,
-        stream.memory.encoded, encoded_capacity,
-        stream.memory.fields, stream.memory.field_capacity,
-        stream.memory.strings, stream.memory.string_capacity,
-        stream.memory.pending, stream.memory.pending_capacity, limits)) { ret false; }
+        memory.encoded, encoded_capacity,
+        memory.fields, memory.field_capacity, memory.strings, memory.string_capacity,
+        memory.pending, memory.pending_capacity, limits)) { ret false; }
     # a refused stream's fields are for nobody
     ret stream.pending_reset == H2_NO_ERROR || hpack.decoder_drop(?stream.decoder);
 }
@@ -5754,6 +5807,112 @@ test headers__a_long_head_borrows_more_room {
     if (!fixture.engine.block_held
         || receive_frame(?fixture, frame.FRAME_PING, 0, 0, ?part[0], 8).kind != EVENT_ERROR
         || !drain_output(?fixture) || !closes(?fixture)) { ret 10; }
+    ret 0;
+}
+
+# a POST head whose path is /first, or trailers of one field with a value of
+# `length` octets, as one HEADERS frame and its CONTINUATION frames
+#[testing]
+fun receive_section(fixture: *Fixture, id: u32, trailers: bool, length: usize) Event {
+    var block: [16384]u8;
+    var used:  usize = 13;
+    if (trailers) { used = 3; }
+    if (trailers) { memory.raw_copy(?block[0], "\x00\x01t", used); }
+    or            { memory.raw_copy(?block[0], "\x83\x87\x04\x06/first\x00\x01b", used); }
+    used = used + hpack.encode_integer(length::u64, 7, 0, ?block[used], 8);
+    var i: usize = 0;
+    for (i < length) {
+        block[used] = 'v';
+        used        = used + 1;
+        i           = i + 1;
+    }
+    var sent: usize = 0;
+    var last: Event = event(?fixture.engine, EVENT_NONE);
+    var typ:  u8    = frame.FRAME_HEADERS;
+    for (sent < used) {
+        var part:  usize = used - sent;
+        var flags: u8    = frame.FLAG_END_HEADERS;
+        if (part > 1000) {
+            part  = 1000;
+            flags = 0;
+        }
+        if (typ == frame.FRAME_HEADERS && trailers) { flags = flags | frame.FLAG_END_STREAM; }
+        last = receive_frame(fixture, typ, flags, id, ?block[sent], part);
+        if (last.kind == EVENT_ERROR) { ret last; }
+        typ  = frame.FRAME_CONTINUATION;
+        sent = sent + part;
+    }
+    ret last;
+}
+
+# whether every octet of a head from `receive_section` is what it was
+#[testing]
+fun head_intact(head: *HeaderBlock, length: usize) bool {
+    if (!field.name_equal(head.path, view.view("/first", 6)) || head.count != 4
+        || head.fields[3].value.len != length) { ret false; }
+    var i: usize = 0;
+    for (i < length) {
+        if (head.fields[3].value.data[i] != 'v') { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+test trailers__leave_the_head_as_it_was {
+    var fixture: Fixture;
+    if (!make_fixture(?fixture, SERVER, wide_config())
+        || server_handshake(?fixture).kind != EVENT_SETTINGS
+        || !drain_output(?fixture)) { ret 1; }
+    val first: usize = stream_footprint(?fixture.source, wide_config());
+
+    # a head in the stream's first buffers, and one that outgrew them
+    var storage: [4]ExchangeMemory;
+    val short:   Event = receive_section(?fixture, 1, false, 100);
+    if (short.kind != EVENT_REQUEST_HEADERS
+        || !make_exchange(?storage[0], short.generation, 1)
+        || !bind_exchange(?fixture.engine, 1, ?storage[0].exchange)
+        || !release_event(?fixture.engine, 1, short.generation)
+        || fixture.account.used[0] != first) { ret 2; }
+    val after_short: Event       = receive_section(?fixture, 1, true, 3000);
+    var short_head:  HeaderBlock = short.headers;
+    if (after_short.kind != EVENT_TRAILERS || after_short.headers.count != 1
+        || after_short.headers.fields[0].value.len != 3000
+        || !head_intact(?short_head, 100)
+        || !release_event(?fixture.engine, 1, after_short.generation)) { ret 3; }
+    val long: Event = receive_section(?fixture, 3, false, 9000);
+    if (long.kind != EVENT_REQUEST_HEADERS
+        || !make_exchange(?storage[1], long.generation, 3)
+        || !bind_exchange(?fixture.engine, 3, ?storage[1].exchange)
+        || !release_event(?fixture.engine, 3, long.generation)) { ret 4; }
+    val held:       usize       = fixture.account.used[0];
+    val after_long: Event       = receive_section(?fixture, 3, true, 3000);
+    var long_head:  HeaderBlock = long.headers;
+    if (after_long.kind != EVENT_TRAILERS || !head_intact(?long_head, 9000)
+        || fixture.account.used[0] != held
+        || !release_event(?fixture.engine, 3, after_long.generation)) { ret 5; }
+
+    # trailers past the room a stream starts with end it, and leave the head too
+    val next: Event = receive_section(?fixture, 5, false, 100);
+    if (next.kind != EVENT_REQUEST_HEADERS
+        || !make_exchange(?storage[2], next.generation, 5)
+        || !bind_exchange(?fixture.engine, 5, ?storage[2].exchange)
+        || !release_event(?fixture.engine, 5, next.generation)) { ret 6; }
+    val large:     Event       = receive_section(?fixture, 5, true, 9000);
+    var next_head: HeaderBlock = next.headers;
+    if (large.kind != EVENT_STREAM_ERROR || large.code != H2_ENHANCE_YOUR_CALM
+        || !head_intact(?next_head, 100)) { ret 7; }
+
+    # and so does the account that has no room for any
+    val last: Event = receive_section(?fixture, 7, false, 100);
+    if (last.kind != EVENT_REQUEST_HEADERS
+        || !make_exchange(?storage[3], last.generation, 7)
+        || !bind_exchange(?fixture.engine, 7, ?storage[3].exchange)
+        || !release_event(?fixture.engine, 7, last.generation)) { ret 8; }
+    fixture.account.budgets[0] = fixture.account.used[0];
+    val refused:   Event       = receive_section(?fixture, 7, true, 9000);
+    var last_head: HeaderBlock = last.headers;
+    if (refused.kind != EVENT_STREAM_ERROR || refused.code != H2_ENHANCE_YOUR_CALM
+        || !head_intact(?last_head, 100) || fixture.engine.block_held) { ret 9; }
     ret 0;
 }
 

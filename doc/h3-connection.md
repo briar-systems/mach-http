@@ -342,7 +342,11 @@ queue is temporarily full.
 
 DATA events borrow the stream read buffer. `consume_data` may release a prefix and
 returns matching QUIC credit. No new read can overwrite that buffer until the event
-is fully consumed. Header events borrow decoded field storage until `release_event`.
+is fully consumed. Header events are held until `release_event`. The fields of a request
+or response head stay where they were decoded until `release_stream`, and those of any
+other section until its event is released. Trailers get fields and strings of their own:
+the pair a long head left, or another of the size a request starts with. Trailers past
+that room, or that the account has no memory for, end the stream with H3_EXCESSIVE_LOAD.
 A server request-header event cannot be released until its stream is bound to one
 generation-matched `http.core.exchange.Exchange`.
 
