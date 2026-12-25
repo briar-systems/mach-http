@@ -398,37 +398,39 @@ pub rec Stream {
     held_data:           *u8;
     held_length:         usize;
     held_end_stream:     bool;
-    output_length:       usize;
-    output_offset:       usize;
-    output_end_stream:   bool;
-    exchange:            *exchange.Exchange;
-    reset_code:          u64;
-    slot:                usize;
-    next_free:           usize;
-    index_position:      usize;
-    ready_next:          usize;
-    queued:              bool;
-    read_parked:         bool;
-    write_parked:        bool;
-    probe_pending:       bool;
-    blocked_listed:      bool;
-    blocked_required:    u64;
-    blocked_next:        usize;
-    blocked_prev:        usize;
-    exchange_listed:     bool;
-    exchange_next:       usize;
-    exchange_prev:       usize;
-    probe:               u8;
-    chunks:              [8]buffers.Chunk;
-    chunk_count:         usize;
-    memory_held:         bool;
-    owes_ack:            bool;
-    owes_cancel:         bool;
-    starved:             bool;
-    starved_next:        usize;
-    moved:               bool;
-    moved_prev:          usize;
-    moved_next:          usize;
+    # the host has put the held DATA event aside, see `keep_data`
+    kept:              bool;
+    output_length:     usize;
+    output_offset:     usize;
+    output_end_stream: bool;
+    exchange:          *exchange.Exchange;
+    reset_code:        u64;
+    slot:              usize;
+    next_free:         usize;
+    index_position:    usize;
+    ready_next:        usize;
+    queued:            bool;
+    read_parked:       bool;
+    write_parked:      bool;
+    probe_pending:     bool;
+    blocked_listed:    bool;
+    blocked_required:  u64;
+    blocked_next:      usize;
+    blocked_prev:      usize;
+    exchange_listed:   bool;
+    exchange_next:     usize;
+    exchange_prev:     usize;
+    probe:             u8;
+    chunks:            [8]buffers.Chunk;
+    chunk_count:       usize;
+    memory_held:       bool;
+    owes_ack:          bool;
+    owes_cancel:       bool;
+    starved:           bool;
+    starved_next:      usize;
+    moved:             bool;
+    moved_prev:        usize;
+    moved_next:        usize;
 }
 
 pub rec Engine[T] {
@@ -816,6 +818,7 @@ fun reset_stream(stream: *Stream, memory_value: StreamMemory) {
     stream.held_data                = nil;
     stream.held_length              = 0;
     stream.held_end_stream          = false;
+    stream.kept                     = false;
     stream.output_length            = 0;
     stream.output_offset            = 0;
     stream.output_end_stream        = false;
@@ -3549,6 +3552,7 @@ fun held_event[T](engine: *Engine[T], stream: *Stream) Event {
 
 fun process_one_stream[T](engine: *Engine[T], stream: *Stream) Event {
     if (!stream.live || stream_terminal(stream)) { ret base_event[T](engine, EVENT_NONE); }
+    if (stream.kept)                             { ret base_event[T](engine, EVENT_NONE); }
     if (stream.held)                             { ret held_event[T](engine, stream); }
     if (stream.starved)                          { ret base_event[T](engine, EVENT_NONE); }
     if (stream.qpack_blocked)                    { ret poll_blocked_reset[T](engine, stream); }
@@ -3595,11 +3599,11 @@ fun stream_has_work[T](engine: *Engine[T], stream: *Stream) bool {
     if (stream.retry_pending)                     { ret true; }
     if (owes_feedback(stream) && !stream.starved) { ret true; }
     if (stream_terminal(stream))                  { ret false; }
-    if (stream.held)                              { ret true; }
+    if (stream.held && !stream.kept)              { ret true; }
     if (stream.kind == STREAM_REQUEST && !stream.write_parked
         && output_pending(stream)) { ret true; }
-    if (stream.starved)       { ret false; }
-    if (stream.qpack_blocked) { ret !stream.blocked_listed || stream.probe_pending; }
+    if (stream.starved || stream.kept) { ret false; }
+    if (stream.qpack_blocked)          { ret !stream.blocked_listed || stream.probe_pending; }
     if ((stream.kind == STREAM_REQUEST || stream.kind == STREAM_CONTROL)
         && stream.frame_started && stream.parser.remaining == 0) { ret true; }
     if (stream.input_offset != stream.input_length) {
@@ -3741,10 +3745,46 @@ pub fun consume_data[T](engine: *Engine[T], id: u64, count: usize) bool {
         stream.held      = false;
         stream.held_kind = EVENT_NONE;
         stream.held_data = nil;
+        stream.kept      = false;
         frame.release(?stream.parser);
     }
     wake_stream[T](engine, stream);
     ret true;
+}
+
+# puts a stream's held DATA event aside, so the engine no longer reports it and
+# goes on with the others. what the stream sends goes on too. its bytes stay
+# where they are and uncredited until they are read, and the next of the stream
+# are reported then
+# ---
+# id:  the held event's stream
+# ret: whether there was one
+pub fun keep_data[T](engine: *Engine[T], id: u64) bool {
+    val stream: *Stream = stream_for[T](engine, id);
+    if (stream == nil || !stream.held || stream.held_kind != EVENT_DATA) { ret false; }
+    stream.kept = true;
+    ret true;
+}
+
+# the bytes of a stream's held DATA event, kept or not, that are not read yet
+pub fun arrived_data[T](engine: *Engine[T], id: u64) usize {
+    val stream: *Stream = stream_for[T](engine, id);
+    if (stream == nil || !stream.held || stream.held_kind != EVENT_DATA) { ret 0; }
+    ret stream.held_length;
+}
+
+# copies out the oldest of a stream's held DATA event, and takes it as read
+# ---
+# output:   where it goes
+# capacity: the room there
+# ret:      how many bytes were copied, zero when none are held
+pub fun read_data[T](engine: *Engine[T], id: u64, output: *u8, capacity: usize) usize {
+    var count: usize = arrived_data[T](engine, id);
+    if (count > capacity)            { count = capacity; }
+    if (count == 0 || output == nil) { ret 0; }
+    memory.raw_copy(output, stream_for[T](engine, id).held_data, count);
+    if (!consume_data[T](engine, id, count)) { ret 0; }
+    ret count;
 }
 
 pub fun release_event[T](engine: *Engine[T], id: u64, generation: u64) bool {
@@ -3876,6 +3916,7 @@ pub fun stop_receiving[T](engine: *Engine[T], id: u64, code: u64) bool {
         stream.held_kind   = EVENT_NONE;
         stream.held_data   = nil;
         stream.held_length = 0;
+        stream.kept        = false;
         frame.release(?stream.parser);
     }
     stream.uncredited          = 0;
@@ -7025,6 +7066,66 @@ test memory__connection_footprint_covers_peak {
         || grow_streams[TestTransport](?fixture.engine, false)) { ret 4; }
     # less the old index, which the last step returned
     if (fixture.account.used[1] != footprint - round16(index_bytes(8))) { ret 5; }
+    ret 0;
+}
+
+# one request's reader is slow. the engine goes on with the other's data and with
+# this one's response, and has the rest of its data once the first is read
+test data__kept_while_others_go_on {
+    var fixture: Fixture;
+    var storage: ExchangeMemory;
+    if (!make_fixture(?fixture, SERVER, test_config())
+        || server_handshake(?fixture).kind != EVENT_SETTINGS) { ret 1; }
+    val wire: *TestWire = taken_request(?fixture, ?storage);
+    if (wire == nil) { ret 2; }
+    var slow:   [16]u8;
+    val first:  usize = append_frame(?slow[0], 16, frame.FRAME_DATA, "abc", 3);
+    val second: usize = append_frame(?slow[first], 16 - first, frame.FRAME_DATA, "de", 2);
+    wire.input        = ?slow[0];
+    wire.input_length = first + second;
+    wire.input_offset = 0;
+    wire_unblock(?fixture.io, wire);
+    if (keep_data[TestTransport](?fixture.engine, 0)
+        || drive(?fixture, EVENT_DATA, 32).data_length != 3
+        || !keep_data[TestTransport](?fixture.engine, 0)
+        || arrived_data[TestTransport](?fixture.engine, 0) != 3) { ret 3; }
+    var turn: usize = 0;
+    for (turn < 8) {
+        if (process[TestTransport](?fixture.engine).kind != EVENT_NONE) { ret 4; }
+        turn = turn + 1;
+    }
+
+    var other_bytes:   [32]u8;
+    val head:          usize     = static_request(?other_bytes[0], 32);
+    val data:          usize     = append_frame(?other_bytes[head], 32 - head, frame.FRAME_DATA, "f", 1);
+    val other:         *TestWire = peer_stream(?fixture, 4, ?other_bytes[0], head + data, true);
+    val request:       Event     = drive(?fixture, EVENT_REQUEST_HEADERS, 32);
+    var other_storage: ExchangeMemory;
+    if (other == nil || request.stream_id != 4
+        || !make_exchange(?other_storage, request.generation, 4)
+        || !bind_exchange[TestTransport](?fixture.engine, 4, ?other_storage.exchange)
+        || !release_event[TestTransport](?fixture.engine, 4, request.generation)
+        || drive(?fixture, EVENT_DATA, 32).stream_id != 4
+        || !consume_data[TestTransport](?fixture.engine, 4, 1)) { ret 5; }
+
+    val service:  exchange.Service = exchange.Service{ctx: nil, serve: test_service};
+    var response: [1]field.Field;
+    response[0] = named(":status", 7, "200", 3);
+    if (dispatch[TestTransport](?fixture.engine, 0, ?service) != exchange.SERVICE_COMPLETE
+        || send_headers[TestTransport](?fixture.engine, 0, ?response[0], 1, false,
+        false).status != OFFER_OUTPUT) { ret 6; }
+    drive(?fixture, EVENT_DATA, 8);
+    if (wire.output_length == 0) { ret 7; }
+
+    var read: [8]u8;
+    if (read_data[TestTransport](?fixture.engine, 0, ?read[0], 2) != 2
+        || arrived_data[TestTransport](?fixture.engine, 0) != 1
+        || drive(?fixture, EVENT_DATA, 8).kind != EVENT_NONE
+        || read_data[TestTransport](?fixture.engine, 0, ?read[2], 6) != 1
+        || !memory.raw_equal(?read[0], "abc", 3)) { ret 8; }
+    if (drive(?fixture, EVENT_DATA, 32).data_length != 2
+        || read_data[TestTransport](?fixture.engine, 0, ?read[0], 8) != 2
+        || !memory.raw_equal(?read[0], "de", 2) || fixture.engine.state != OPEN) { ret 9; }
     ret 0;
 }
 
