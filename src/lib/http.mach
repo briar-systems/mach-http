@@ -6,6 +6,7 @@ pub val VERSION: str = $mach.project.version;
 fwd http.core.method;
 fwd http.core.status;
 fwd http.core.field;
+fwd http.core.head;
 fwd http.core.target;
 fwd http.core.body;
 fwd http.core.message;

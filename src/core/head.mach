@@ -1,0 +1,86 @@
+# where a head is put together on its way out
+#
+# every version writes a head whole before any of it is sent. most are short, so an
+# engine keeps no more room than a short one needs, and borrows a chunk for a longer
+# one until the last of it has left. how long a head may be is for the limits of its
+# fields to say, never for this.
+#
+# a room only keeps track of where a head goes. what a chunk is charged to, and what
+# happens when there is none, is the engine's.
+
+use std.memory.buffers;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+
+# ---
+# data:         where the next head goes
+# capacity:     the bytes `data` holds
+# own:          the engine's buffer, nil for an engine that keeps none
+# own_capacity: the bytes `own` holds
+# chunk:        what was borrowed for a longer head
+# borrowed:     whether `data` is that chunk
+pub rec Room {
+    data:         *u8;
+    capacity:     usize;
+    own:          *u8;
+    own_capacity: usize;
+    chunk:        buffers.Chunk;
+    borrowed:     bool;
+}
+
+# ---
+# own:      the engine's buffer, which has to outlive the room, or nil
+# capacity: the bytes it holds
+# ret:      a room that has borrowed nothing
+pub fun room(own: *u8, capacity: usize) Room {
+    ret Room{data: own, capacity: capacity, own: own, own_capacity: capacity};
+}
+
+# ---
+# place: the room, whose last head has left
+# bytes: the most a head may take
+# ret:   whether it goes in as it is, or the engine has to borrow for it
+pub fun fits(place: *Room, bytes: usize) bool {
+    ret bytes <= place.capacity;
+}
+
+# puts the next head in a borrowed chunk
+# ---
+# place: a room that has borrowed nothing
+# chunk: what the engine borrowed, which the room has until `vacate`
+# bytes: the bytes it asked for
+pub fun borrow(place: *Room, chunk: buffers.Chunk, bytes: usize) {
+    place.data     = chunk.data;
+    place.capacity = bytes;
+    place.chunk    = chunk;
+    place.borrowed = true;
+}
+
+# goes back to the engine's own buffer, once a head has left or is not to be sent
+# ---
+# place: the room
+# chunk: what it had borrowed, for the engine to release
+# ret:   whether it had borrowed anything
+pub fun vacate(place: *Room, chunk: *buffers.Chunk) bool {
+    if (!place.borrowed) { ret false; }
+    @chunk = place.chunk;
+    @place = room(place.own, place.own_capacity);
+    ret true;
+}
+
+test room__borrows_for_a_long_head_and_goes_back {
+    var own:   [8]u8;
+    var long:  [32]u8;
+    var given: buffers.Chunk;
+    var place: Room = room(?own[0], 8);
+    if (!fits(?place, 8) || fits(?place, 9) || vacate(?place, ?given)) { ret 1; }
+
+    var chunk: buffers.Chunk;
+    chunk.data = ?long[0];
+    borrow(?place, chunk, 32);
+    if (place.data != ?long[0] || !fits(?place, 32) || fits(?place, 33)) { ret 2; }
+    if (!vacate(?place, ?given) || given.data != ?long[0]
+        || place.data != ?own[0] || fits(?place, 9) || vacate(?place, ?given)) { ret 3; }
+}

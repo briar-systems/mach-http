@@ -26,7 +26,7 @@ Everything else is borrowed from the account. `Config` sizes it:
 | kept data | 4 KiB for a body that fits, or 16 KiB at a time | from `keep_data` until it is read, skipped, or its stream released | `data_lane` |
 | write buffer | `write_bytes`, or `batch_bytes` once it has grown | while output is staged or in flight | `connection_lane` |
 | frame payload | `frame_payload_bytes` | while a frame's payload is copied, and until a DATA event it backs is consumed | `connection_lane` |
-| encoder output and pending entries | from `Config.outbound_hpack`, or `Config.hpack` where that is zero | from `send_headers` or `send_push_promise` until the block's last frame is staged | `connection_lane` |
+| encoder output | what the block takes, up to `max_encoded_block_bytes` of `Config.outbound_hpack`, or `Config.hpack` where that is zero | from `send_headers` or `send_push_promise` until the block's last frame is staged | `connection_lane` |
 
 `init` takes the first record chunk and its index. A refusal there fails `init`. At
 `config_default` an idle engine holds 2,880 bytes on x86_64: four 656-byte records
@@ -396,6 +396,12 @@ the detached exchange, and the stream slot can be released without waiting for t
 completion.
 
 ## Headers and bodies
+
+`send_response` takes a response's status and the fields an HTTP/1 response is written
+from, and leaves out the ones only HTTP/1 has. `send_headers` takes a list with the
+pseudo-fields in front, for a request, trailers, or a response that has one. How long a
+block may be is for `Config.outbound_hpack` to say. The memory for it follows its own
+length.
 
 Header blocks may span any number of HEADERS, PUSH_PROMISE, and CONTINUATION frames.
 No control frame can interleave with an outbound continuation sequence. Incoming

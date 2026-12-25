@@ -1,6 +1,7 @@
 use http.core.body;
 use http.core.deadline;
 use http.core.field;
+use http.core.head;
 use http.core.message;
 use http.core.method;
 use http.core.status;
@@ -127,7 +128,8 @@ pub val OFFER_ERROR:   OfferStatus = 5;
 # write_bytes:        the write buffer, held while output is staged
 # slot_storage_bytes: a slot's request line, fields and trailers as they are on the
 #                     wire, with room for a chunk line in between
-# slot_scratch_bytes: serialized head and trailer bytes per slot
+# slot_scratch_bytes: the room each slot has to put its head together. a longer one
+#                     borrows what it needs until it is written
 # slot_lane:          the budget lane of per-request slot memory
 # connection_lane:    the budget lane of the read and write buffers
 pub rec Config {
@@ -151,7 +153,8 @@ pub rec Config {
 
 val SLOT_BUFFERS: usize = 4;
 
-# the buffers one live slot borrows, all or nothing, until the slot is swept
+# the buffers one live slot borrows, all or nothing, until the slot is swept, and
+# what a head that outgrows `head` borrows beside them
 pub rec SlotMemory {
     storage:          *u8;
     storage_capacity: usize;
@@ -159,8 +162,7 @@ pub rec SlotMemory {
     field_capacity:   usize;
     trailers:         *field.Field;
     trailer_capacity: usize;
-    scratch:          *u8;
-    scratch_capacity: usize;
+    head:             head.Room;
     chunks:           [4]buffers.Chunk;
     held:             bool;
 }
@@ -430,13 +432,30 @@ fun acquire_slot_memory(engine: *Engine, slot: *Slot) bool {
     slot.memory.field_capacity   = limits.max_headers;
     slot.memory.trailers         = slot.memory.chunks[2].data::*field.Field;
     slot.memory.trailer_capacity = limits.max_trailers;
-    slot.memory.scratch          = slot.memory.chunks[3].data;
-    slot.memory.scratch_capacity = engine.configured.slot_scratch_bytes;
-    slot.memory.held             = true;
+    slot.memory.head             = head.room(slot.memory.chunks[3].data,
+        engine.configured.slot_scratch_bytes);
+    slot.memory.held = true;
     ret true;
 }
 
+# room to put together a head of `bytes`. a refusal registers nothing: a response
+# whose head finds no room is answered with a shorter one, which has its own
+fun fit_head(engine: *Engine, slot: *Slot, bytes: usize) bool {
+    if (head.fits(?slot.memory.head, bytes)) { ret true; }
+    val got: buffers.Acquired = buffers.source_acquire(engine.source, engine.account,
+        buffer_request(bytes, engine.configured.slot_lane), false);
+    if (!granted(got)) { ret false; }
+    head.borrow(?slot.memory.head, got.chunk, bytes);
+    ret true;
+}
+
+fun release_head(engine: *Engine, slot: *Slot) {
+    var chunk: buffers.Chunk;
+    if (head.vacate(?slot.memory.head, ?chunk)) { release_one(engine, chunk); }
+}
+
 fun release_slot_memory(engine: *Engine, slot: *Slot) {
+    release_head(engine, slot);
     if (slot.memory.held) {
         var i: usize = SLOT_BUFFERS;
         for (i != 0) {
@@ -807,8 +826,9 @@ pub fun enqueue_request(engine: *Engine, version: message.Version,
     val memory: SlotMemory = slot.memory;
     if (!parser.init_response(?slot.parser, request_method.kind, memory.storage, memory.storage_capacity, memory.fields, memory.field_capacity,
         memory.trailers, memory.trailer_capacity, engine.configured.parser)
+        || !fit_head(engine, slot, serializer.request_bytes(request_method, request_target, fields))
         || !serializer.init_request(?slot.serializer, version, request_method, request_target,
-        fields, trailers, memory.scratch, memory.scratch_capacity)) {
+        fields, trailers, slot.memory.head.data, slot.memory.head.capacity)) {
         reset_slot(engine, slot);
         engine.count = engine.count - 1;
         ret NO_SLOT;
@@ -885,6 +905,18 @@ pub fun rejection(engine: *Engine, index: usize) status.Status {
     ret engine.slots[index].rejected;
 }
 
+# puts a response's head together, and gives back what was borrowed for it if it
+# cannot be sent
+fun begin_response(engine: *Engine, slot: *Slot, version: message.Version,
+    request_method: method.Kind, code: status.Status, reason: view.View,
+    fields: *field.Fields, trailers: *field.Fields) bool {
+    if (!fit_head(engine, slot, serializer.response_bytes(reason, fields))) { ret false; }
+    if (serializer.init_response(?slot.serializer, version, request_method, code, reason, fields,
+        trailers, slot.memory.head.data, slot.memory.head.capacity)) { ret true; }
+    release_head(engine, slot);
+    ret false;
+}
+
 pub fun prepare_informational(engine: *Engine, index: usize, code: status.Status,
     reason: view.View, fields: *field.Fields, now: time.Instant) bool {
     if (!slot_live(engine, index) || engine.role != SERVER || engine.state == TUNNEL
@@ -893,9 +925,8 @@ pub fun prepare_informational(engine: *Engine, index: usize, code: status.Status
         || engine.slots[index].final_prepared || engine.slots[index].rejected != 0
         || !deadline.valid_now(now)) { ret false; }
     val slot: *Slot = ?engine.slots[index];
-    if (!serializer.init_response(?slot.serializer, slot.parser.parsed.version,
-        slot.request_method.kind, code, reason, fields, nil,
-        slot.memory.scratch, slot.memory.scratch_capacity)) { ret false; }
+    if (!begin_response(engine, slot, slot.parser.parsed.version, slot.request_method.kind,
+        code, reason, fields, nil)) { ret false; }
     slot.serializer_active = true;
     slot.out_kind          = OUT_INFORMATIONAL;
     if (!slot.write_deadline.active) {
@@ -904,6 +935,18 @@ pub fun prepare_informational(engine: *Engine, index: usize, code: status.Status
     ret true;
 }
 
+# put a slot's final response in line to be written
+# ---
+# engine:   the engine
+# index:    the slot, whose request has been read or refused
+# code:     the status, 101 for an upgrade
+# reason:   the reason phrase
+# fields:   the fields, which are done with when this returns
+# trailers: the trailers, nil for none. they are read when the body has ended, and have
+#           to stay as they are from then until the response is written
+# now:      the time
+# ret:      whether it is. one that cannot be sent, or whose head finds no memory,
+#           leaves the slot free to be given another
 pub fun prepare_response(engine: *Engine, index: usize, code: status.Status,
     reason: view.View, fields: *field.Fields, trailers: *field.Fields,
     now: time.Instant) bool {
@@ -921,9 +964,9 @@ pub fun prepare_response(engine: *Engine, index: usize, code: status.Status,
         version     = rejection_version(slot);
         method_kind = rejection_method(slot);
     }
-    if (!serializer.init_response(?slot.serializer, version,
-        method_kind, code, reason, fields, trailers,
-        slot.memory.scratch, slot.memory.scratch_capacity)) { ret false; }
+    if (!begin_response(engine, slot, version, method_kind, code, reason, fields, trailers)) {
+        ret false;
+    }
     slot.serializer_active = true;
     slot.final_prepared    = true;
     slot.out_kind          = OUT_RESPONSE;
@@ -954,7 +997,8 @@ pub fun offer(engine: *Engine, index: usize, body: *u8,
     val slot:   *Slot            = ?engine.slots[index];
     val result: serializer.Write = serializer.write(?slot.serializer,
         engine.write_buffer, engine.write_capacity, body, body_length, body_final);
-    if (result.written == 0) { release_write(engine); }
+    if (result.written == 0)                                { release_write(engine); }
+    if (slot.serializer.phase != serializer.SERIALIZE_HEAD) { release_head(engine, slot); }
     if (result.status == serializer.WRITE_ERROR) {
         fail(engine, ERROR_SERIALIZER);
         ret Offer{status: OFFER_ERROR, consumed: result.consumed,
@@ -3175,5 +3219,63 @@ test offer_file__reads_when_the_transport_or_body_cannot {
     fixture.transport.adapter.submit_file = nil;
     if (offer_file(?fixture.engine, 0, ?source.reader, 30).status != OFFER_BODY
         || fixture.engine.write_length != 0) { ret 3; }
+    ret 0;
+}
+
+# a value longer than the room `test_config` gives a head
+#[testing]
+val LONG_VALUE: usize = 2000;
+
+# writes slot `index`'s output `capacity` bytes at a time into `wire`, and counts them
+#[testing]
+fun flush_wire(fixture: *Fixture, index: usize, wire: *u8, capacity: usize,
+    now: time.Instant) usize {
+    var total: usize = 0;
+    for (fixture.slots[index].serializer_active) {
+        val offered: Offer = offer(?fixture.engine, index, nil, 0, true);
+        if (offered.status != OFFER_OUTPUT || offered.produced > capacity - total
+            || !submit_write(?fixture.engine)) { ret 0; }
+        memory.raw_copy(?wire[total], fixture.io.write_buffer, offered.produced);
+        total = total + offered.produced;
+        if (complete_write(fixture, offered.produced, now).kind == EVENT_ERROR) { ret 0; }
+    }
+    ret total;
+}
+
+test prepare_response__a_long_head_borrows_until_it_is_written {
+    var fixture: Fixture;
+    val now:     time.Instant = test_now(100);
+    if (!make_fixture(?fixture, SERVER, 1)) { ret 1; }
+    val headers: Event = complete_read(?fixture, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", false, now);
+    if (headers.kind != EVENT_REQUEST_HEADERS
+        || process(?fixture.engine, now).kind != EVENT_REQUEST_COMPLETE) { ret 2; }
+    val held:  usize = fixture.account.used[0];
+    var text:  [LONG_VALUE]u8;
+    var items: [2]field.Field;
+    memory.raw_fill(?text[0], 'v', LONG_VALUE);
+    var fields: field.Fields = field.init(?items[0], 2, field.limits(2, 4096, 64, 4096));
+    field.append(?fields, field.Field{name: view.view("X-Long", 6),
+        value: view.view(?text[0], LONG_VALUE)});
+    field.append(?fields, field.Field{name: view.view("Content-Length", 14),
+        value: view.view("0", 1)});
+
+    # one with no memory for it leaves the slot to a shorter one
+    fixture.account.budgets[0] = held;
+    if (prepare_response(?fixture.engine, headers.slot, status.OK, view.view("OK", 2), ?fields,
+        nil, now) || fixture.engine.memory_blocked
+        || fixture.slots[headers.slot].serializer_active) { ret 3; }
+    fixture.account.budgets[0] = 1 << 25;
+
+    # it is put together in exactly what it takes, which goes back with its last byte
+    val head: usize = serializer.response_bytes(view.view("OK", 2), ?fields);
+    if (!prepare_response(?fixture.engine, headers.slot, status.OK, view.view("OK", 2), ?fields,
+        nil, now) || fixture.account.used[0] != held + round16(head)
+        || fixture.slots[headers.slot].serializer.head_length != head) { ret 4; }
+    var wire: [4096]u8;
+    if (flush_wire(?fixture, headers.slot, ?wire[0], 4096, now) != head
+        || !memory.raw_equal(?wire[0], "HTTP/1.1 200 OK\r\nX-Long: vv", 27)
+        || !memory.raw_equal(?wire[25 + LONG_VALUE], "\r\nContent-Length: 0\r\n\r\n", 23)
+        || fixture.account.used[0] != held) { ret 5; }
+    if (!release(?fixture.engine, headers.slot, now) || fixture.engine.state != OPEN) { ret 6; }
     ret 0;
 }

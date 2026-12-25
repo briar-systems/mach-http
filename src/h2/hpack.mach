@@ -1034,13 +1034,15 @@ pub fun decoder_feed(decoder: *Decoder, input: *u8,
         count: decoder.field_count, bytes: decoder.header_bytes, error: ERROR_NONE};
 }
 
+# `pending` is where the fields that `REPRESENT_INCREMENTAL` indexes wait for the
+# block to be finished, and nil for an encoder that indexes none
 pub fun encoder_init(encoder: *Encoder, table: *DynamicTable,
     output: *u8, output_capacity: usize, pending: *Entry,
     pending_capacity: usize, limits: Limits) bool {
     if (encoder == nil || encoder.initialized || !limits_valid(limits)
         || output == nil || output_capacity == 0
         || output_capacity > limits.max_encoded_block_bytes
-        || pending_capacity < limits.max_header_count
+        || (pending != nil && pending_capacity < limits.max_header_count)
         || !shadow_init(?encoder.shadow, table, pending, pending_capacity)) { ret false; }
     encoder.shadow.fold_names  = true;
     encoder.limits             = limits;
@@ -1065,19 +1067,17 @@ fun encoder_error(encoder: *Encoder, error: Error) Encode {
     ret Encode{ok: false, written: 0, error: error};
 }
 
-# `fold` writes the string's ascii lowercase, for field names
+# `fold` writes the string's ascii lowercase, for field names. huffman coding is
+# used where it is asked for and no longer than the string, so a string never takes
+# more than its own octets and its length
 fun encode_string(output: *u8, capacity: usize, value: view.View,
-    use_huffman: bool, fold: bool) usize {
+    allow_huffman: bool, fold: bool) usize {
     if (!view_valid(value) || output == nil || capacity == 0) { ret 0; }
     var encoded_length: usize = value.len;
-    if (use_huffman && fold) {
-        encoded_length = huffman.encoded_size_lower(value.data, value.len);
-        if (encoded_length == (-1)::usize) { ret 0; }
-    }
-    or (use_huffman) {
-        encoded_length = huffman.encoded_size(value.data, value.len);
-        if (encoded_length == (-1)::usize) { ret 0; }
-    }
+    if (allow_huffman && fold) { encoded_length = huffman.encoded_size_lower(value.data, value.len); }
+    or (allow_huffman)         { encoded_length = huffman.encoded_size(value.data, value.len); }
+    val use_huffman: bool = allow_huffman && encoded_length <= value.len;
+    if (!use_huffman) { encoded_length = value.len; }
     var pattern: u8 = 0;
     if (use_huffman) { pattern = 0x80; }
     val prefix: usize = encode_integer(encoded_length::u64, 7, pattern,

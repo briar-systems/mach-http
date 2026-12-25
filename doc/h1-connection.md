@@ -16,9 +16,17 @@ the engine. An initialized engine holds no buffer. `Config` sizes what it borrow
 | read buffer | `read_bytes` | from readability until its input is consumed |
 | write buffer | `write_bytes` | while output is staged or in flight |
 | slot set | `slot_storage_bytes`, header and trailer fields, `slot_scratch_bytes` | while the slot is live |
+| a longer head to send | what it takes | until it is copied to the write buffer |
 
-Slot sets are charged to `slot_lane` and the read and write buffers to
+Slot sets and longer heads are charged to `slot_lane` and the read and write buffers to
 `connection_lane`. A slot set is taken all or nothing.
+
+A head is put together in the slot's `slot_scratch_bytes`, or in a chunk of its own when
+it is longer than that. The limits of its fields say how long it may be.
+`serializer.response_bytes` and `request_bytes` tell what one takes. Its fields are done
+with when `prepare_response` or `enqueue_request` returns. Trailers are read once the body
+has ended and written from where they are, so they have to stay as they are until the
+message is written.
 
 A line is read into the slot's storage and its parts stay there, so one field may be as
 long as `max_header_bytes` allows. `slot_storage_bytes` holds the request line, the
@@ -36,7 +44,10 @@ A refusal never fails the connection:
 
 - A refused read buffer or server slot set returns `EVENT_MEMORY_BLOCKED`. The input
   stays unread, `submit_read` refuses, and `process` retries the same step.
-- A refused client slot set makes `enqueue_request` return `NO_SLOT`.
+- A refused client slot set, or a longer request head, makes `enqueue_request` return
+  `NO_SLOT`.
+- A refused longer head makes `prepare_response` return false, and registers nothing. The
+  slot can be given a shorter response, which has its own room.
 - A refused write buffer makes `offer` return `OFFER_BLOCKED` with `ERROR_MEMORY`.
 
 A refusal because the pool was exhausted, or because its backing refused, registers

@@ -4,6 +4,7 @@ use http.core.body;
 use http.core.deadline;
 use http.core.exchange;
 use http.core.field;
+use http.core.head;
 use http.core.message;
 use http.core.method;
 use http.core.records;
@@ -427,12 +428,7 @@ pub rec Engine {
     inbound_table:             hpack.DynamicTable;
     outbound_table:            hpack.DynamicTable;
     encoder:                   hpack.Encoder;
-    encoder_pending:           *hpack.Entry;
-    encoder_pending_capacity:  usize;
-    header_output:             *u8;
-    header_output_capacity:    usize;
-    encode_chunks:             [2]buffers.Chunk;
-    header_output_held:        bool;
+    header_room:               head.Room;
     header_output_active:      bool;
     header_output_length:      usize;
     header_output_offset:      usize;
@@ -829,36 +825,20 @@ fun settle_payload(engine: *Engine) {
     engine.frame_payload_capacity = 0;
 }
 
-# the encoder output and its pending entries, all or nothing, for one encode
-fun acquire_encoder(engine: *Engine) bool {
-    if (engine.header_output_held) { ret true; }
-    val limits:   hpack.Limits       = outbound_limits(engine.configured);
-    var requests: [2]buffers.Request = [2]buffers.Request{
-        buffer_request(limits.max_encoded_block_bytes, 0,
-            engine.configured.connection_lane),
-        buffer_request(limits.max_header_count * $size_of(hpack.Entry), 0,
-            engine.configured.connection_lane),
-    };
-    val got: buffers.Acquired = buffers.source_acquire_n(engine.source, engine.account,
-        ?requests[0], 2, ?engine.encode_chunks[0], true);
-    if (!transient_granted(engine, got)) { ret false; }
-    engine.header_output_held       = true;
-    engine.header_output            = engine.encode_chunks[0].data;
-    engine.header_output_capacity   = limits.max_encoded_block_bytes;
-    engine.encoder_pending          = engine.encode_chunks[1].data::*hpack.Entry;
-    engine.encoder_pending_capacity = limits.max_header_count;
+# room to encode one header block that takes at most `bytes`
+fun acquire_encoder(engine: *Engine, bytes: usize) bool {
+    if (head.fits(?engine.header_room, bytes)) { ret true; }
+    var chunk: buffers.Chunk;
+    if (!acquire_transient(engine, bytes, ?chunk)) { ret false; }
+    head.borrow(?engine.header_room, chunk, bytes);
     ret true;
 }
 
 fun release_encoder(engine: *Engine) {
-    if (!engine.header_output_held || engine.header_output_active) { ret; }
-    release_chunk(engine, engine.encode_chunks[1], engine.configured.connection_lane);
-    release_chunk(engine, engine.encode_chunks[0], engine.configured.connection_lane);
-    engine.header_output_held       = false;
-    engine.header_output            = nil;
-    engine.header_output_capacity   = 0;
-    engine.encoder_pending          = nil;
-    engine.encoder_pending_capacity = 0;
+    var chunk: buffers.Chunk;
+    if (!engine.header_output_active && head.vacate(?engine.header_room, ?chunk)) {
+        release_chunk(engine, chunk, engine.configured.connection_lane);
+    }
 }
 
 # the requests one decoding stream's set is acquired with, STREAM_BUFFERS of them
@@ -937,9 +917,7 @@ pub fun connection_footprint(source: *buffers.Source, configured: Config) usize 
         || !measured(source, buffer_request(largest_write(configured), 0, lane), ?total)
         || !measured(source, buffer_request(configured.frame_payload_bytes, 0, lane), ?total)
         || !measured(source, buffer_request(outbound.max_encoded_block_bytes, 0, lane),
-        ?total)
-        || !measured(source, buffer_request(outbound.max_header_count
-        * $size_of(hpack.Entry), 0, lane), ?total)) { ret 0; }
+        ?total)) { ret 0; }
     if (widens(configured)) {
         var requests: [2]buffers.Request;
         block_requests(configured, ?requests[0]);
@@ -1799,11 +1777,7 @@ pub fun init(engine: *Engine, role: Role, connection_transport: *transport.Trans
     engine.header_wire_stream        = 0;
     engine.header_kind               = 0;
     engine.header_end_stream         = false;
-    engine.encoder_pending           = nil;
-    engine.encoder_pending_capacity  = 0;
-    engine.header_output             = nil;
-    engine.header_output_capacity    = 0;
-    engine.header_output_held        = false;
+    engine.header_room               = head.room(nil, 0);
     engine.header_output_active      = false;
     engine.header_output_length      = 0;
     engine.header_output_offset      = 0;
@@ -2291,7 +2265,7 @@ fun prepare_header_output(engine: *Engine) bool {
     if (engine.header_output_offset + available == engine.header_output_length) {
         flags = flags | frame.FLAG_END_HEADERS;
     }
-    val payload:  *u8 = (?engine.header_output[engine.header_output_offset]);
+    val payload:  *u8 = ?engine.header_room.data[engine.header_output_offset];
     var promised: [4]u8;
     put_u32(?promised[0], engine.header_output_stream);
     if (!build_frame(engine, frame.Header{length: (available + prefix)::u32, typ: typ,
@@ -3402,27 +3376,26 @@ pub fun complete_io(engine: *Engine, completion: *transport.Completion,
 }
 
 # a pushed response has no interim head, since its first head is what opens it
-fun outbound_header_kind(engine: *Engine, stream: *Stream,
-    items: *field.Field, count: usize) u8 {
+fun outbound_header_kind(engine: *Engine, stream: *Stream, outbound: *section.Outbound) u8 {
     if (stream.initial_headers_sent)                     { ret HEADER_TRAILERS; }
     if (engine.role == CLIENT && stream.initiated_local) { ret HEADER_REQUEST; }
     if (engine.role == SERVER && !stream.initiated_local
-        && section.informational(items, count, false)) { ret HEADER_INFORMATIONAL; }
+        && section.interim(outbound)) { ret HEADER_INFORMATIONAL; }
     ret HEADER_RESPONSE;
 }
 
-fun encoder_start(engine: *Engine) bool {
-    if (!acquire_encoder(engine)) { ret false; }
+fun encoder_start(engine: *Engine, bytes: usize) bool {
     var encoder: hpack.Encoder;
     engine.encoder = encoder;
     var limits: hpack.Limits = outbound_limits(engine.configured);
+    if (bytes < limits.max_encoded_block_bytes)                   { limits.max_encoded_block_bytes = bytes; }
+    if (!acquire_encoder(engine, limits.max_encoded_block_bytes)) { ret false; }
     if (engine.peer.max_header_list_size != 0xffffffff
         && limits.max_header_list_bytes > engine.peer.max_header_list_size::usize) {
         limits.max_header_list_bytes = engine.peer.max_header_list_size::usize;
     }
     if (!hpack.encoder_init(?engine.encoder, ?engine.outbound_table,
-        engine.header_output, engine.header_output_capacity,
-        engine.encoder_pending, engine.encoder_pending_capacity, limits)) { ret false; }
+        engine.header_room.data, limits.max_encoded_block_bytes, nil, 0, limits)) { ret false; }
     if (engine.outbound_table.requires_update) {
         if (!hpack.encoder_table_size(?engine.encoder,
             engine.outbound_table.required_min_bytes).ok) { ret false; }
@@ -3434,22 +3407,35 @@ fun encoder_start(engine: *Engine) bool {
     ret true;
 }
 
-# the encoder buffers are held from here until the block's last frame is written
-fun encode_headers(engine: *Engine, items: *field.Field,
-    count: usize, huffman_strings: bool) bool {
-    if (!encoder_start(engine)) {
+fun encode_field(engine: *Engine, item: field.Field, huffman_strings: bool) bool {
+    ret hpack.encoder_field(?engine.encoder, item, hpack.REPRESENT_AUTO, huffman_strings).ok;
+}
+
+# the encoder's room is held from here until the block's last frame is written
+# ---
+# outbound:        the section, as `validate_outbound` took it
+# bytes:           the most it takes encoded
+# huffman_strings: whether strings may be huffman coded
+# ret:             whether the block is ready to be framed
+fun encode_headers(engine: *Engine, outbound: *section.Outbound, bytes: usize,
+    huffman_strings: bool) bool {
+    if (!encoder_start(engine, bytes)) {
         release_encoder(engine);
         ret false;
     }
+    var digits:  [3]u8;
+    var written: bool = outbound.status == 0
+        || encode_field(engine, section.status_field(outbound.status, ?digits), huffman_strings);
     var i: usize = 0;
-    for (i < count) {
-        if (!hpack.encoder_field(?engine.encoder, items[i], hpack.REPRESENT_AUTO,
-            huffman_strings).ok) {
-            hpack.encoder_abort(?engine.encoder);
-            release_encoder(engine);
-            ret false;
-        }
+    for (written && i < outbound.count) {
+        written = !section.carries(outbound, i)
+            || encode_field(engine, outbound.items[i], huffman_strings);
         i = i + 1;
+    }
+    if (!written) {
+        hpack.encoder_abort(?engine.encoder);
+        release_encoder(engine);
+        ret false;
     }
     val encoded: hpack.Encode = hpack.encoder_finish(?engine.encoder);
     if (!encoded.ok) {
@@ -3472,27 +3458,60 @@ fun encode_refused(engine: *Engine, id: u32) Offer {
         stream_id: id, error: ERROR_PROTOCOL};
 }
 
+# offers a section whose pseudo-fields are among its items: a request's head, a
+# response's, or trailers
+# ---
+# engine:          the engine
+# id:              the stream it goes on
+# items:           the fields, pseudo-fields first, borrowed for the call alone
+# count:           how many there are
+# end_stream:      whether nothing follows it
+# huffman_strings: whether strings may be huffman coded
+# ret:             OFFER_BLOCKED leaves it to be offered again, OFFER_ERROR is a section
+#                  that cannot be sent and that leaves the stream as it was
 pub fun send_headers(engine: *Engine, id: u32, items: *field.Field,
     count: usize, end_stream: bool, huffman_strings: bool) Offer {
+    var outbound: section.Outbound = section.listed(items, count);
+    ret send_section(engine, id, ?outbound, end_stream, huffman_strings);
+}
+
+# offers the head of a response, final or interim, from the same fields an HTTP/1
+# response is written from. the fields only HTTP/1 has are left out
+# ---
+# engine:          the engine
+# id:              the stream of its request
+# code:            its status
+# fields:          its fields, borrowed for the call alone
+# end_stream:      whether neither a body nor trailers follow
+# huffman_strings: whether strings may be huffman coded
+# ret:             as `send_headers`
+pub fun send_response(engine: *Engine, id: u32, code: status.Status, fields: *field.Fields,
+    end_stream: bool, huffman_strings: bool) Offer {
+    var outbound: section.Outbound = section.response(code, fields);
+    ret send_section(engine, id, ?outbound, end_stream, huffman_strings);
+}
+
+fun send_section(engine: *Engine, id: u32, outbound: *section.Outbound, end_stream: bool,
+    huffman_strings: bool) Offer {
     val stream: *Stream = stream_for(engine, id);
     if (engine == nil || !engine.initialized || stream == nil
         || (!stream_writable(stream)
         && !(stream.state == STREAM_RESERVED_LOCAL && stream.push_promise_sent))
         || engine.header_output_active
-        || (items == nil && count != 0) || stream.trailers_sent
+        || (outbound.items == nil && outbound.count != 0) || stream.trailers_sent
         || (stream.initial_headers_sent && !end_stream)) {
         ret Offer{status: OFFER_BLOCKED, consumed: 0, produced: 0,
             stream_id: id, error: ERROR_STATE};
     }
-    val kind:    u8    = outbound_header_kind(engine, stream, items, count);
+    val kind:    u8    = outbound_header_kind(engine, stream, outbound);
     var checked: HeaderBlock;
     var maximum: usize = outbound_limits(engine.configured).max_header_list_bytes;
     if (engine.peer.max_header_list_size != 0xffffffff
         && maximum > engine.peer.max_header_list_size::usize) {
         maximum = engine.peer.max_header_list_size::usize;
     }
-    if (!section.validate(items, count, kind,
-        engine.peer.enable_connect_protocol == 1, maximum, false, ?checked)
+    if (!section.validate_outbound(outbound, kind,
+        engine.peer.enable_connect_protocol == 1, maximum, ?checked)
         || (kind == HEADER_INFORMATIONAL && end_stream)
         || (end_stream && checked.has_content_length && checked.content_length != 0
         && !(kind == HEADER_RESPONSE && stream.exchange != nil
@@ -3503,7 +3522,7 @@ pub fun send_headers(engine: *Engine, id: u32, items: *field.Field,
         ret Offer{status: OFFER_ERROR, consumed: 0, produced: 0,
             stream_id: id, error: ERROR_PROTOCOL};
     }
-    if (!encode_headers(engine, items, count, huffman_strings)) {
+    if (!encode_headers(engine, outbound, section.encoded_bytes(checked.bytes), huffman_strings)) {
         ret encode_refused(engine, id);
     }
     engine.header_output_stream      = id;
@@ -3525,7 +3544,7 @@ pub fun send_headers(engine: *Engine, id: u32, items: *field.Field,
     val produced:     usize       = engine.write_length - staged;
     var status_value: OfferStatus = OFFER_DONE;
     if (produced != 0) { status_value = OFFER_OUTPUT; }
-    ret Offer{status: status_value, consumed: count, produced: produced,
+    ret Offer{status: status_value, consumed: outbound.count, produced: produced,
         stream_id: id, error: ERROR_NONE};
 }
 
@@ -3556,10 +3575,11 @@ pub fun send_push_promise(engine: *Engine, parent_id: u32, promised_id: u32,
         ret Offer{status: OFFER_ERROR, consumed: 0, produced: 0,
             stream_id: promised_id, error: ERROR_STATE};
     }
-    val parent:   *Stream = stream_for(engine, parent_id);
-    val promised: *Stream = stream_for(engine, promised_id);
+    val parent:   *Stream          = stream_for(engine, parent_id);
+    val promised: *Stream          = stream_for(engine, promised_id);
     var checked:  HeaderBlock;
-    var maximum:  usize   = outbound_limits(engine.configured).max_header_list_bytes;
+    var outbound: section.Outbound = section.listed(items, count);
+    var maximum:  usize            = outbound_limits(engine.configured).max_header_list_bytes;
     if (engine.peer.max_header_list_size != 0xffffffff
         && maximum > engine.peer.max_header_list_size::usize) {
         maximum = engine.peer.max_header_list_size::usize;
@@ -3567,13 +3587,12 @@ pub fun send_push_promise(engine: *Engine, parent_id: u32, promised_id: u32,
     if (engine.role != SERVER
         || parent == nil || promised == nil || promised.state != STREAM_RESERVED_LOCAL
         || engine.header_output_active || !stream_writable(parent)
-        || !section.validate(items, count, HEADER_PUSH,
-        engine.peer.enable_connect_protocol == 1,
-        maximum, false, ?checked)) {
+        || !section.validate_outbound(?outbound, HEADER_PUSH,
+        engine.peer.enable_connect_protocol == 1, maximum, ?checked)) {
         ret Offer{status: OFFER_ERROR, consumed: 0, produced: 0,
             stream_id: promised_id, error: ERROR_STATE};
     }
-    if (!encode_headers(engine, items, count, huffman_strings)) {
+    if (!encode_headers(engine, ?outbound, section.encoded_bytes(checked.bytes), huffman_strings)) {
         var refused: Offer = encode_refused(engine, promised_id);
         if (refused.status == OFFER_ERROR) { refused.error = ERROR_STATE; }
         ret refused;
@@ -5359,8 +5378,8 @@ test memory__idle_engine_and_stream_hold_exact_sets {
     if (id == 0 || fixture.account.used[0] != stream_set_bytes()
         || fixture.account.used[1] != idle_bytes()) { ret 3; }
     if (send_headers(?fixture.engine, id, ?request[0], 4, true, true).status != OFFER_OUTPUT
-        || fixture.engine.header_output_held || !fixture.engine.write_held) { ret 4; }
-    if (!finish_write(?fixture, false) || fixture.engine.header_output_held
+        || fixture.engine.header_room.borrowed || !fixture.engine.write_held) { ret 4; }
+    if (!finish_write(?fixture, false) || fixture.engine.header_room.borrowed
         || fixture.engine.write_held || fixture.account.used[1] != idle_bytes()) { ret 5; }
     var status_ok: [1]u8;
     status_ok[0] = 0x88;
@@ -6021,7 +6040,8 @@ test memory__connection_footprint_covers_peak {
     # everything the lane can hold at once fits a budget of exactly that
     fixture.account.budgets[1] = footprint;
     if (!acquire_write(?fixture.engine, 9, false) || !acquire_payload(?fixture.engine)
-        || !acquire_encoder(?fixture.engine)) { ret 3; }
+        || !acquire_encoder(?fixture.engine,
+        outbound_limits(fixture.engine.configured).max_encoded_block_bytes)) { ret 3; }
     var old: usize = 0;
     for (fixture.engine.stream_capacity < 40) {
         old = index_bytes(fixture.engine.index_capacity);
@@ -7275,5 +7295,65 @@ test cancel_stream__whole_table_at_once {
     if (receive_frame(?fixture, frame.FRAME_HEADERS, frame.FLAG_END_HEADERS, 81,
         ?block[0], 6).kind != EVENT_REQUEST_HEADERS
         || fixture.engine.stream_capacity != capacity) { ret 6; }
+    ret 0;
+}
+
+test send_response__a_long_head_borrows_what_it_takes {
+    var fixture:    Fixture;
+    var configured: Config = test_config();
+    var storage:    ExchangeMemory;
+    configured.outbound_hpack = hpack.Limits{max_header_list_bytes: 8192, max_header_count: 8,
+        max_string_bytes: 8192, max_encoded_block_bytes: 8192};
+    if (!make_fixture(?fixture, SERVER, configured)
+        || server_handshake(?fixture).kind != EVENT_SETTINGS || !drain_output(?fixture)
+        || !open_request(?fixture, 1, true, ?storage)) { ret 1; }
+    val idle:  usize = fixture.account.used[1];
+    var text:  [5000]u8;
+    var items: [3]field.Field;
+    memory.raw_fill(?text[0], '|', 5000);
+    var fields: field.Fields = field.init(?items[0], 3, field.limits(3, 8192, 64, 8192));
+    field.append(?fields, named("Connection", 10, "close", 5));
+    field.append(?fields, field.Field{name: view.view("X-Long", 6),
+        value: view.view(?text[0], 5000)});
+
+    # huffman coding would double it, so it is sent as it is, in as many frames as it
+    # takes
+    if (send_response(?fixture.engine, 1, status.OK, ?fields, true, true).status != OFFER_OUTPUT
+        || !fixture.engine.header_room.borrowed
+        || fixture.engine.header_room.capacity > 5000 + 3 * 32 + 20) { ret 2; }
+    if (fixture.engine.header_output_length != 1 + 1 + 1 + 5 + 3 + 5000) { ret 3; }
+    if (!drain_output(?fixture) || fixture.engine.header_room.borrowed
+        || fixture.account.used[1] != idle || fixture.engine.state != OPEN) { ret 4; }
+    ret 0;
+}
+
+test send_response__leaves_out_what_only_http1_has {
+    var fixture: Fixture;
+    var first:   ExchangeMemory;
+    if (!served_handshake(?fixture) || !open_request(?fixture, 1, false, ?first)) { ret 1; }
+    var items:  [4]field.Field;
+    var fields: field.Fields = field.init(?items[0], 4, field.limits(4, 256, 64, 64));
+    field.append(?fields, named("Connection", 10, "keep-alive", 10));
+    field.append(?fields, named("Transfer-Encoding", 17, "chunked", 7));
+    field.append(?fields, named("Content-Type", 12, "text/x-demo", 11));
+    if (send_response(?fixture.engine, 1, status.OK, ?fields, false, false).status != OFFER_OUTPUT
+        || !submit_write(?fixture.engine, test_now(100))) { ret 2; }
+    # the static :status 200 entry, then the static content-type name with a literal value
+    if (fixture.io.write_length != 9 + 1 + 2 + 1 + 11 || fixture.io.write_buffer[9] != 0x88) {
+        ret 3;
+    }
+
+    # an interim head is one by its status, and a pseudo-field is no field of a response
+    var second: Fixture;
+    if (!served_handshake(?second) || !open_request(?second, 1, false, ?first)) { ret 4; }
+    var hint: field.Fields = field.init(?items[0], 4, field.limits(4, 256, 64, 64));
+    field.append(?hint, named("Link", 4, "</a>", 4));
+    if (send_response(?second.engine, 1, status.EARLY_HINTS, ?hint, true, false).status
+        != OFFER_ERROR
+        || send_response(?second.engine, 1, status.EARLY_HINTS, ?hint, false, false).status
+        != OFFER_OUTPUT || stream_for(?second.engine, 1).initial_headers_sent) { ret 5; }
+    items[0] = named(":status", 7, "204", 3);
+    if (!drain_output(?second) || send_response(?second.engine, 1, status.OK, ?hint, false,
+        false).status != OFFER_ERROR) { ret 6; }
     ret 0;
 }
