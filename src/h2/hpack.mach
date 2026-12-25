@@ -12,6 +12,8 @@ use std.types.string.str_view;
 use std.types.view;
 
 fwd huffman_decode:             huffman.decode;
+fwd huffman_decoded_length:     huffman.decoded_length;
+fwd HUFFMAN_REFUSED:            huffman.REFUSED;
 fwd huffman_encode:             huffman.encode;
 fwd huffman_encode_lower:       huffman.encode_lower;
 fwd huffman_encoded_size:       huffman.encoded_size;
