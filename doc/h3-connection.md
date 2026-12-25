@@ -366,8 +366,14 @@ server's boundary for retry and permits their exchange to be detached. Server
 graceful shutdown first sends the maximum request-stream ID, then the first request
 ID not admitted. New requests at or above the final boundary are rejected. The QUIC
 application close begins only after final GOAWAY, every admitted request, all stream
-output, and all critical queues settle. Remote FIN produces one terminal event even
-while the local response side remains open.
+output, and all critical queues settle, and the transport has released every stream this
+side is done with. A QUIC close discards what the peer has not acknowledged, so the end of
+a response would be lost otherwise. The host's drain deadline or the transport's idle
+timeout bounds the wait, and `forgo_linger` ends it for a host that needs the memory now.
+`close_ready` says that only the close is left. A peer's transport may drop what its
+application has not read when the close arrives, so a host that wants to give a slow one
+time waits from there before it calls `progress_close`. Remote FIN produces one terminal
+event even while the local response side remains open.
 
 Connection cancellation and protocol failure cancel every bound exchange, reset
 live request streams, map the exact HTTP/3 or QPACK application error to QUIC, and
