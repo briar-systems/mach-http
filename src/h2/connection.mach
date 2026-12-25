@@ -213,10 +213,11 @@ pub rec Settings {
 # connection_lane:     the budget lane of records, the index and transient buffers
 # data_lane:           the budget lane of data kept for its stream, see `keep_data`
 # header_timeout_ns:   a server's wait for its first request, and any header block
-# request_timeout_ns:  a stream's wait for the peer's half to close
+# request_timeout_ns:  a stream's wait for the peer's half to close, 0 for no limit
 # idle_timeout_ns:     a connection with no live stream
-# write_timeout_ns:    a transport write, and a stream or connection send stall
-# total_timeout_ns:    the connection's whole life
+# write_timeout_ns:    a transport write, and a stream or connection send stall, 0
+#                      for no limit
+# total_timeout_ns:    the connection's whole life, 0 for no limit
 pub rec Config {
     local:                   Settings;
     hpack:                   hpack.Limits;
@@ -495,7 +496,7 @@ pub fun config_default() Config {
         request_timeout_ns:      30000000000,
         idle_timeout_ns:         60000000000,
         write_timeout_ns:        30000000000,
-        total_timeout_ns:        300000000000,
+        total_timeout_ns:        0,
     };
 }
 
@@ -573,10 +574,10 @@ fun config_valid(configured: Config) bool {
         && configured.hpack.max_string_bytes != 0
         && configured.hpack.max_encoded_block_bytes != 0
         && deadline.duration_valid(configured.header_timeout_ns)
-        && deadline.duration_valid(configured.request_timeout_ns)
+        && deadline.optional_valid(configured.request_timeout_ns)
         && deadline.duration_valid(configured.idle_timeout_ns)
-        && deadline.duration_valid(configured.write_timeout_ns)
-        && deadline.duration_valid(configured.total_timeout_ns);
+        && deadline.optional_valid(configured.write_timeout_ns)
+        && deadline.optional_valid(configured.total_timeout_ns);
 }
 
 fun memory_valid(memory_value: StreamMemory, configured: Config) bool {
@@ -1155,9 +1156,10 @@ fun timed_push(engine: *Engine, kind: usize, stream: *Stream, due: time.Instant)
     streams.list_insert(list, ?stream.entry, after);
 }
 
-# a member keeps the deadline it joined with until it leaves
+# a member keeps the deadline it joined with until it leaves. with no duration there
+# is nothing to wait for, and the list stays empty
 fun timed_set(engine: *Engine, kind: usize, stream: *Stream, member: bool, duration: u64) {
-    if (!member) { list_set(engine, kind, stream, false); }
+    if (!member || duration == 0) { list_set(engine, kind, stream, false); }
     or (!streams.list_has(?engine.lists[kind], ?stream.entry)) {
         timed_push(engine, kind, stream, deadline.after(engine.now, duration).at);
     }
@@ -1186,7 +1188,8 @@ fun refresh_window_stall(engine: *Engine) {
     val stalled: bool = engine.send_window <= 0 && engine.lists[LIST_WRITABLE].count != 0;
     if (!stalled) { engine.window_deadline = deadline.none(); }
     or (!engine.window_deadline.active) {
-        engine.window_deadline = deadline.after(engine.now, engine.configured.write_timeout_ns);
+        engine.window_deadline = deadline.after_optional(engine.now,
+            engine.configured.write_timeout_ns);
     }
 }
 
@@ -1581,7 +1584,7 @@ pub fun init(engine: *Engine, role: Role, connection_transport: *transport.Trans
     engine.error                     = ERROR_NONE;
     engine.h2_error                  = H2_NO_ERROR;
     engine.now                       = now;
-    engine.total_deadline            = deadline.after(now, configured.total_timeout_ns);
+    engine.total_deadline            = deadline.after_optional(now, configured.total_timeout_ns);
     engine.wait_deadline             = deadline.none();
     engine.idle_deadline             = deadline.none();
     engine.header_deadline           = deadline.none();
@@ -2181,7 +2184,7 @@ pub fun submit_write(engine: *Engine, now: time.Instant) bool {
     }
     engine.write_token    = submitted.ok;
     engine.write_pending  = true;
-    engine.write_deadline = deadline.after(engine.now, engine.configured.write_timeout_ns);
+    engine.write_deadline = deadline.after_optional(engine.now, engine.configured.write_timeout_ns);
     ret true;
 }
 
@@ -3824,6 +3827,7 @@ fun make_buffers(fixture: *Fixture, classes: *buffers.ClassConfig, class_count: 
 #[testing]
 fun test_config() Config {
     var configured: Config = config_default();
+    configured.total_timeout_ns              = 300000000000;
     configured.max_streams                   = 4;
     configured.local.header_table_size       = 4096;
     configured.local.max_concurrent_streams  = 4;
@@ -6314,6 +6318,39 @@ test deadline__stream_without_window_resets_at_write_timeout {
     fixture.clock = test_now(125);
     if (!drain_output(?fixture))                           { ret 6; }
     if (!resets_at(?fixture, 155, 1, ERROR_WRITE_TIMEOUT)) { ret 7; }
+    ret 0;
+}
+
+test deadline__zero_is_no_limit {
+    var fixture:    Fixture;
+    var configured: Config = test_config();
+    if (config_default().total_timeout_ns != 0) { ret 1; }
+    configured.request_timeout_ns = 0;
+    configured.write_timeout_ns   = 0;
+    configured.total_timeout_ns   = 0;
+    if (!make_fixture(?fixture, SERVER, configured)
+        || server_handshake(?fixture).kind != EVENT_SETTINGS || !drain_output(?fixture)) { ret 2; }
+    # the peer owes the rest of a request, and a stream waits for the connection window
+    var first:  ExchangeMemory;
+    var second: ExchangeMemory;
+    if (!open_request(?fixture, 1, false, ?first) || !open_request(?fixture, 3, true, ?second)
+        || !respond(?fixture, 3)) { ret 3; }
+    fixture.engine.send_window = 0;
+    if (!set_writable(?fixture.engine, 3, true, test_now(105))
+        || next_deadline(?fixture.engine).active) { ret 4; }
+    # and one for its own
+    fixture.engine.send_window = 100;
+    val stream: *Stream = stream_for(?fixture.engine, 3);
+    stream.send_window = 0;
+    refresh_stream(?fixture.engine, stream);
+    if (next_deadline(?fixture.engine).active) { ret 5; }
+    # and a write is in flight
+    var opaque: [8]u8;
+    receive_frame(?fixture, frame.FRAME_PING, 0, 0, ?opaque[0], 8);
+    if (!submit_write(?fixture.engine, test_now(106))
+        || next_deadline(?fixture.engine).active) { ret 6; }
+    if (tick(?fixture.engine, test_now(1000000)).kind != EVENT_NONE
+        || fixture.engine.state != OPEN) { ret 7; }
     ret 0;
 }
 
