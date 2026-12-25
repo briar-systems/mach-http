@@ -127,6 +127,11 @@ Every per-event path costs O(changed streams), not O(capacity).
   the stream is refused. When the connection lane has none the connection ends with
   ENHANCE_YOUR_CALM, since the block cannot be read. Zero, the default, gives every
   stream the largest buffers from the start.
+- **Trailers.** The head of a request or response stays where it was decoded until
+  `release_stream`, so a host may keep its views that long. Trailers get fields and
+  strings of their own, on the stream lane: the pair a long head left, or another of
+  the same size. Trailers past that room, or that the account has no memory for, end
+  the stream with ENHANCE_YOUR_CALM.
 
 Each stream also carries links for the engine's work sets. A stream is a member of
 a set exactly when its state says it has that kind of work. Every mutation that

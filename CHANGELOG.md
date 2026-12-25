@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- Trailers no longer overwrite the head of their request or response. `h2` and `h3` decoded both into the same storage, so a host that kept a request's views while its body arrived saw them change. A head now stays as it was until `release_stream`, and trailers get as much room as a head has at first.
 - A head past a limit no longer ends the whole `h2` or `h3` connection (#271). The block is read to its end, so the shared table stays in step, and only its stream is reset or answered. A block past the encoded limit still ends an `h2` connection.
 - An `h3` head whose string is over `max_field_bytes` was reported as a decompression failure (#271).
 
