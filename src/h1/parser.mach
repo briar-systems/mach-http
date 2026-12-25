@@ -62,6 +62,7 @@ pub val ERROR_INVALID_CHUNK_TERMINATOR: Error = 20;
 pub val ERROR_INVALID_TRAILER:          Error = 21;
 pub val ERROR_INCOMPLETE:               Error = 22;
 pub val ERROR_TARGET_LIMIT:             Error = 23;
+pub val ERROR_HEADER_COUNT_LIMIT:       Error = 24;
 
 pub rec Limits {
     max_start_line:    usize;
@@ -503,7 +504,12 @@ fun parse_field_line(parser: *Parser, trailers: bool) bool {
     if (trailers) { added = field.append_trailer(?parser.parsed.trailers, item); }
     or            { added = field.append(?parser.parsed.fields, item); }
     if (added != field.ADD_OK) {
-        fail(parser, field_error(trailers));
+        # a field too many is a limit, where any other is not one a peer may send
+        var error: Error = field_error(trailers);
+        if (!trailers && (added == field.ADD_COUNT_LIMIT || added == field.ADD_STORAGE_LIMIT)) {
+            error = ERROR_HEADER_COUNT_LIMIT;
+        }
+        fail(parser, error);
         ret false;
     }
     keep_line(parser, value_end);

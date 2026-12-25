@@ -831,7 +831,7 @@ fun rejection_status(error: parser.Error) status.Status {
         ret status.URI_TOO_LONG;
     }
     if (error == parser.ERROR_HEADER_LINE_LIMIT || error == parser.ERROR_HEADER_BYTES_LIMIT
-        || error == parser.ERROR_STORAGE_LIMIT) {
+        || error == parser.ERROR_HEADER_COUNT_LIMIT || error == parser.ERROR_STORAGE_LIMIT) {
         ret status.REQUEST_HEADER_FIELDS_TOO_LARGE;
     }
     if (error == parser.ERROR_BODY_LIMIT) { ret status.CONTENT_TOO_LARGE; }
@@ -2995,6 +2995,9 @@ test rejection__status_follows_the_failure {
         != status.REQUEST_HEADER_FIELDS_TOO_LARGE) { ret 7; }
     if (rejected_with("POST /a HTTP/1.1\r\nHost: x\r\nContent-Length: 1025\r\n\r\n")
         != status.CONTENT_TOO_LARGE) { ret 8; }
+    # one field more than the fixture takes
+    if (rejected_with("GET /a HTTP/1.1\r\nHost: x\r\nA: 1\r\nA: 1\r\nA: 1\r\nA: 1\r\nA: 1\r\nA: 1\r\nA: 1\r\nA: 1\r\n\r\n")
+        != status.REQUEST_HEADER_FIELDS_TOO_LARGE) { ret 9; }
     ret 0;
 }
 
