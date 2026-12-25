@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.32.4] - 2026-12-25
+
 ### Added
 
 - `http.core.date` reads and writes the dates that fields carry, and `http.core.retry_after` reads how long a response asks to wait. #306
