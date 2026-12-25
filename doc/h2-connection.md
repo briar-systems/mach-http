@@ -26,7 +26,7 @@ Everything else is borrowed from the account. `Config` sizes it:
 | kept data | 4 KiB for a body that fits, or 16 KiB at a time | from `keep_data` until it is read, skipped, or its stream released | `data_lane` |
 | write buffer | `write_bytes`, or `batch_bytes` once it has grown | while output is staged or in flight | `connection_lane` |
 | frame payload | `frame_payload_bytes` | while a frame's payload is copied, and until a DATA event it backs is consumed | `connection_lane` |
-| encoder output and pending entries | from `Config.hpack` | from `send_headers` or `send_push_promise` until the block's last frame is staged | `connection_lane` |
+| encoder output and pending entries | from `Config.outbound_hpack`, or `Config.hpack` where that is zero | from `send_headers` or `send_push_promise` until the block's last frame is staged | `connection_lane` |
 
 `init` takes the first record chunk and its index. A refusal there fails `init`. At
 `config_default` an idle engine holds 2,880 bytes on x86_64: four 656-byte records
