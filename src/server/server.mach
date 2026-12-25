@@ -25,6 +25,7 @@ use A: std.allocator;
 use std.allocator.page;
 use std.chrono.date;
 use chrono_format: std.chrono.format;
+use std.chrono.monotonic;
 use std.chrono.time;
 use io_error:  std.io.error;
 use io_handle: std.io.handle;
@@ -471,8 +472,9 @@ fun granted(got: buffers.Acquired) bool {
     ret sel got.status.ok;
 }
 
+# every deadline is on this clock, which a test can stop
 fun instant_now() time.Instant {
-    val clock: time.InstantClock = time.instant();
+    val clock: time.InstantClock = monotonic.instant();
     if (sel clock.ok) { ret clock.ok; }
     ret time.Instant{sec: 0, nsec: 0};
 }
@@ -2346,7 +2348,7 @@ fun wait_timeout(server: *Server, now: time.Instant) i32 {
 fun turn(server: *Server, timeout: i32) {
     var completions: [64]io_runtime.Completion;
     val waited:      res[usize, io_error.Error] = net_async.wait(?server.driver, ?completions[0],
-        BATCH, timeout);
+        BATCH, monotonic.wait_ms(timeout));
     val now: time.Instant = instant_now();
     if (sel waited.ok) {
         var i: usize = 0;
@@ -2392,6 +2394,8 @@ pub fun serve(server: *Server) Report {
 #[testing]
 val STREAM_BYTES:   u64   = 1048576;
 #[testing]
+val PARK_NS:        u64   = 100000000;
+#[testing]
 val TRICKLE_CHUNKS: u64   = 8;
 #[testing]
 val TRICKLE_BYTES:  usize = 16;
@@ -2416,6 +2420,8 @@ rec Harness {
     settles:  i64;
     settled:  i64;
     late:     i64;
+    # the client may go on once /park has asked for its deadline
+    parked: i64;
     # the /trickle exchange and the chunks its client has asked for
     trickle: Waker;
     nudges:  i64;
@@ -2506,12 +2512,20 @@ fun fill_body(state: *TestBody, output: *u8, capacity: usize) body.Progress {
 # pending read and the wake that resumes it run on every chunk. an endless body
 # sends one chunk and then parks, never finishing, until it is cancelled. a
 # trickled body sends one small chunk per nudge from its client
+# whether the client asked for another chunk since the last one
+#[testing]
+fun nudged(state: *TestBody) bool {
+    ret atomic.exchange(?state.harness.nudges, 0) != 0;
+}
+
 #[testing]
 fun test_read(context: ptr, output: *u8, capacity: usize,
     trailers: *field.Fields) body.Progress {
     val state: *TestBody = context::*TestBody;
     if (!state.endless && state.sent == state.length) { ret body.complete(body.REUSE_ALLOWED); }
     if ((state.endless || state.trickle) && state.sent != 0) {
+        # the client may have asked for this chunk before the last one was off
+        if (state.trickle && nudged(state)) { ret fill_body(state, output, capacity); }
         state.token    = state.token + 1;
         state.output   = output;
         state.capacity = capacity;
@@ -2534,7 +2548,7 @@ fun test_complete(context: ptr, token: u64, trailers: *field.Fields) body.Progre
     val state: *TestBody = context::*TestBody;
     if (token != state.token) { ret body.failed("unexpected completion", body.REUSE_FORBIDDEN); }
     # a turn the body did not ask for finds it still parked
-    if (state.endless || (state.trickle && atomic.exchange(?state.harness.nudges, 0) == 0)) {
+    if (state.endless || (state.trickle && !nudged(state))) {
         state.token = state.token + 1;
         ret body.pending(state.token);
     }
@@ -2560,13 +2574,6 @@ fun test_release(context: ptr) {}
 fun path_is(target: view.View, text: str) bool {
     val length: usize = str_len(text);
     ret target.len == length && memory.raw_equal(target.data, text, length);
-}
-
-#[testing]
-fun test_now() time.Instant {
-    val clock: time.InstantClock = time.instant();
-    if (sel clock.err) { ret time.Instant{sec: 0, nsec: 0}; }
-    ret clock.ok;
 }
 
 # answers with its own path, or streams /stream and /endless. /fail fails, /hold
@@ -2600,9 +2607,10 @@ fun test_serve(context: ptr, call: *Call) exchange.ServiceStatus {
     if (path_is(path, "/park")) {
         if (!state.parked) {
             state.parked  = true;
-            state.wake_at = time.instant_add(test_now(), 100000000);
+            state.wake_at = time.instant_add(instant_now(), PARK_NS::i64);
+            atomic.store(?harness.parked, 1);
         }
-        if (time.instant_before(test_now(), state.wake_at)) {
+        if (time.instant_before(instant_now(), state.wake_at)) {
             call.wake_at = opt[time.Instant].some{state.wake_at};
             ret exchange.SERVICE_PENDING;
         }
@@ -2795,6 +2803,8 @@ fun test_settle(context: ptr, call: *Call) {
 fun client_main(argument: *u8) {
     val harness: *Harness = argument::*Harness;
     harness.result = harness.scenario(harness);
+    # a scenario that gave up leaves connections only the drain deadline ends
+    if (harness.result != 0) { pass_waits(harness); }
     shutdown(?harness.server);
 }
 
@@ -2838,11 +2848,13 @@ fun test_config() Config {
     ret configured;
 }
 
-# serve until the scenario's client has finished and the drain has stopped the server
+# serve until the scenario's client has finished and the drain has stopped the server.
+# time stands still for the server until the scenario moves it
 #[testing]
 fun run_scenario(harness: *Harness, configured: Config, scenario: Scenario, report: *Report) bool {
     harness.scenario = scenario;
     harness.result   = -1;
+    if (!monotonic.freeze()) { ret false; }
     val backed: err[A.Error] = page.make(?harness.backing);
     if (sel backed.err) { ret false; }
     val hooks: Hooks = Hooks{ctx: harness::ptr, start: nil, ready: ready_hook,
@@ -2854,6 +2866,29 @@ fun run_scenario(harness: *Harness, configured: Config, scenario: Scenario, repo
     @report = serve(?harness.server);
     if (harness.spawned) { thread.join(?harness.client); }
     ret destroy(?harness.server);
+}
+
+# from here the server's every wait is over at once, so whatever it waits for a
+# deadline to do happens now
+#[testing]
+fun pass_waits(harness: *Harness) {
+    monotonic.skip_waits(true);
+    io_runtime.wake(?harness.server.runtime);
+}
+
+# returns once the server is done with `count` connections, which is later than their
+# clients see them close
+#[testing]
+fun await_closed(harness: *Harness, count: u64) {
+    for (atomic.load((?harness.server.report.closed)::*i64) < count::i64) { os.sleep(1000000); }
+}
+
+# time passes for the server, which looks at the clock again
+#[testing]
+fun pass_time(harness: *Harness, duration_ns: u64) bool {
+    val moved: bool = monotonic.advance(duration_ns);
+    io_runtime.wake(?harness.server.runtime);
+    ret moved;
 }
 
 #[testing]
@@ -2960,9 +2995,11 @@ fun pending_scenario(harness: *Harness) i64 {
     var stream: tcp.Stream;
     var buffer: [2048]u8;
     var have:   usize = 0;
-    # nothing wakes /park but the deadline it asked for
     if (!connect_to(harness, ?stream)
-        || !send_text(?stream, "GET /park HTTP/1.1\r\nHost: x\r\n\r\n")
+        || !send_text(?stream, "GET /park HTTP/1.1\r\nHost: x\r\n\r\n")) { ret 1; }
+    # nothing takes /park up again but the deadline it asked for
+    for (atomic.load(?harness.parked) == 0) { os.sleep(1000000); }
+    if (!pass_time(harness, PARK_NS)
         || !read_until(?stream, ?buffer[0], 2048, ?have, "\r\n\r\n/park")) { ret 1; }
     have = 0;
     if (!send_text(?stream, "GET /fail HTTP/1.1\r\nHost: x\r\n\r\n")
@@ -3054,8 +3091,9 @@ fun limits_scenario(harness: *Harness) i64 {
     tcp.stream_close(?third);
     # a head that never finishes is closed at the header timeout
     var fourth: tcp.Stream;
-    if (!connect_to(harness, ?fourth) || !send_text(?fourth, "GET / HTTP/1.1\r\n")
-        || !read_to_end(?fourth, ?extra)) { ret 7; }
+    if (!connect_to(harness, ?fourth) || !send_text(?fourth, "GET / HTTP/1.1\r\n")) { ret 7; }
+    pass_waits(harness);
+    if (!read_to_end(?fourth, ?extra)) { ret 8; }
     tcp.stream_close(?fourth);
     ret 0;
 }
@@ -3098,9 +3136,12 @@ fun drain_scenario(harness: *Harness) i64 {
     val head:     usize = find(?buffer[0], have, "\r\n\r\n") + 4;
     var received: u64   = (have - head)::u64;
     if (!read_to_end(?stream, ?received) || received != STREAM_BYTES) { ret 3; }
+    # nothing but the drain deadline ends the other two
     var ignored: u64 = 0;
-    if (!read_to_end(?endless, ?ignored) || !read_to_end(?held, ?ignored)) { ret 4; }
     tcp.stream_close(?stream);
+    await_closed(harness, 1);
+    pass_waits(harness);
+    if (!read_to_end(?endless, ?ignored) || !read_to_end(?held, ?ignored)) { ret 4; }
     tcp.stream_close(?endless);
     tcp.stream_close(?held);
     ret 0;
@@ -3117,7 +3158,6 @@ fun progress_scenario(harness: *Harness) i64 {
         || !send_text(?stalled, "GET /endless HTTP/1.1\r\nHost: x\r\n\r\n")
         || !read_until(?stalled, ?buffer[0], 2048, ?have, "\r\n\r\n")) { ret 1; }
     have = 0;
-    val started: time.Instant = test_now();
     if (!connect_to(harness, ?stream)
         || !send_text(?stream, "GET /trickle HTTP/1.1\r\nHost: x\r\n\r\n")
         || !read_until(?stream, ?buffer[0], 2048, ?have, "\r\n\r\n")) { ret 2; }
@@ -3125,7 +3165,7 @@ fun progress_scenario(harness: *Harness) i64 {
     var received: u64 = (have - (find(?buffer[0], have, "\r\n\r\n") + 4))::u64;
     # one chunk a tenth of a second, each well inside the response timeout
     for (received < total) {
-        os.sleep(100000000);
+        if (!monotonic.advance(100000000)) { ret 3; }
         atomic.store(?harness.nudges, 1);
         if (!wake(harness.trickle)) { ret 3; }
         val got: res[usize, io_error.Error] = tcp.stream_read(?stream, ?buffer[0], 2048);
@@ -3134,9 +3174,7 @@ fun progress_scenario(harness: *Harness) i64 {
         received = received + got.ok::u64;
     }
     # the stream outlived the response timeout more than twice over
-    if (received != total || time.instant_before(test_now(), time.instant_add(started, 600000000))) {
-        ret 5;
-    }
+    if (received != total) { ret 5; }
     # the stalled one was closed at its response timeout, long before the drain
     var ignored: u64 = 0;
     if (!read_to_end(?stalled, ?ignored)) { ret 6; }
@@ -3353,8 +3391,10 @@ fun socket_drain_scenario(harness: *Harness) i64 {
         ret 3;
     }
     # the silent one is cut at the drain deadline
-    if (!read_to_end(?silent, ?extra)) { ret 4; }
     tcp.stream_close(?polite);
+    await_closed(harness, 1);
+    pass_waits(harness);
+    if (!read_to_end(?silent, ?extra)) { ret 4; }
     tcp.stream_close(?silent);
     ret 0;
 }

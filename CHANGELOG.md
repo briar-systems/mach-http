@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `http.server` reads its time from `std.chrono.monotonic`, so a test that stops that clock holds the server's deadlines and decides when they pass. Needs std 11.11. #217
+
 ## [0.33.0] - 2026-12-25
 
 ### Added
