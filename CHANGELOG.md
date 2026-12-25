@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.33.0] - 2026-12-25
+
 ### Added
 
 - `http.core.streams` is the table of a multiplexed connection's streams and the lists they are on, and `http.core.content` counts a message's content against what its head said. The HTTP/2 and HTTP/3 engines each had their own of both. #292
