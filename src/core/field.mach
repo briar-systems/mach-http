@@ -66,6 +66,19 @@ pub rec Field {
     sensitive: bool;
 }
 
+# a block of fields in storage its owner lends
+#
+# `append` and `append_trailer` read every byte of what they add, so a block built
+# through them holds only valid fields, and `bounded` is all a layer handed one
+# needs to ask. the storage is open, and a holder may write it, so whatever puts a
+# block on the wire reads the bytes again with `validate` or `section.validate`
+# ---
+# items:    the storage, of which the first len are the block
+# len:      how many fields the block holds
+# capacity: how many the storage holds
+# bytes:    the bytes of every name and value together
+# limits:   what append keeps the block within
+# valid:    whether init was given storage it could use
 pub rec Fields {
     items:    *Field;
     len:      usize;
@@ -228,10 +241,28 @@ pub fun within_limits(actual: Limits, maximum: Limits) bool {
         && actual.max_value_bytes <= maximum.max_value_bytes;
 }
 
+# whether a block's storage and counts agree with each other and with a bound,
+# without reading a field. it takes `append`'s word for the bytes, so it is no
+# check of a block whose storage was written directly
+# ---
+# fields:  the block
+# maximum: the most its own limits may allow
+# ret:     whether it is usable and within both limits
+pub fun bounded(fields: *Fields, maximum: Limits) bool {
+    ret fields != nil && fields.valid && within_limits(fields.limits, maximum)
+        && (fields.capacity == 0 || fields.items != nil) && fields.len <= fields.capacity
+        && fields.len <= fields.limits.max_count && fields.bytes <= fields.limits.max_bytes;
+}
+
+# whether a block is bounded and every byte of every field is one it may hold, the
+# check that stands between a block and the wire
+# ---
+# fields:   the block
+# maximum:  the most its own limits may allow
+# trailers: whether it is a trailer section, which may not hold every name
+# ret:      whether the block may be sent
 pub fun validate(fields: *Fields, maximum: Limits, trailers: bool) bool {
-    if (fields == nil || !fields.valid || !within_limits(fields.limits, maximum)
-        || (fields.capacity != 0 && fields.items == nil) || fields.len > fields.capacity
-        || fields.len > fields.limits.max_count) { ret false; }
+    if (!bounded(fields, maximum)) { ret false; }
     var bytes: usize = 0;
     var i:     usize = 0;
     for (i < fields.len) {
@@ -361,4 +392,27 @@ test validate__detects_mutation_and_weaker_limits {
     fields.bytes = 8;
     if (validate(?fields, limits(0, 16, 8, 8), false)) { ret 4; }
     ret 0;
+}
+
+test bounded__holds_a_block_to_its_storage_and_limits_and_leaves_bytes_to_validate {
+    val room:   Limits = limits(2, 16, 8, 8);
+    var items:  [2]Field;
+    var fields: Fields = init(?items[0], 2, room);
+    if (append(?fields, Field{name: view.view("a", 1), value: view.view("1", 1), sensitive: false}) != ADD_OK) { ret 1; }
+    if (!bounded(?fields, room) || !validate(?fields, room, false))                                            { ret 2; }
+    if (bounded(nil, room) || bounded(?fields, limits(1, 16, 8, 8)))                                           { ret 3; }
+
+    var broken: Fields = fields;
+    broken.len = 3;
+    if (bounded(?broken, room)) { ret 4; }
+    broken       = fields;
+    broken.items = nil;
+    if (bounded(?broken, room)) { ret 5; }
+    broken       = fields;
+    broken.bytes = 17;
+    if (bounded(?broken, room)) { ret 6; }
+
+    # a field written past append is caught where bytes are read
+    items[0].value = view.view("\n", 1);
+    if (!bounded(?fields, room) || validate(?fields, room, false)) { ret 7; }
 }

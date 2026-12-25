@@ -227,8 +227,8 @@ pub fun validate_request_status(request: *Request, configured: Limits) RequestSt
     if (!method.valid(request.method, configured.max_method_bytes))                       { ret REQUEST_METHOD; }
     if (!target.valid_for_method(request.target, request.method.kind, configured.target)) { ret REQUEST_TARGET; }
     if (!valid_metadata(request.metadata, configured.max_endpoint_bytes))                 { ret REQUEST_METADATA; }
-    if (!field.validate(?request.fields, configured.request_fields, false))               { ret REQUEST_FIELDS; }
-    if (!field.validate(?request.trailers, configured.request_trailers, true))            { ret REQUEST_TRAILERS; }
+    if (!field.bounded(?request.fields, configured.request_fields))                       { ret REQUEST_FIELDS; }
+    if (!field.bounded(?request.trailers, configured.request_trailers))                   { ret REQUEST_TRAILERS; }
     if (request.method.kind == method.TRACE && (!request.body.has_length || request.body.declared_length != 0)) {
         ret REQUEST_METHOD_BODY;
     }
@@ -310,8 +310,8 @@ pub fun commit_response(response: *Response, method_kind: method.Kind, configure
     if (response == nil || response.generation == 0
         || !response_status_allowed(method_kind, response.status)) { ret RESPONSE_INVALID; }
     if (response.committed) { ret RESPONSE_COMMITTED; }
-    if (!field.validate(?response.fields, configured.response_fields, false)
-        || !field.validate(?response.trailers, configured.response_trailers, true)) { ret RESPONSE_LIMIT; }
+    if (!field.bounded(?response.fields, configured.response_fields)
+        || !field.bounded(?response.trailers, configured.response_trailers)) { ret RESPONSE_LIMIT; }
     if (!status.permits_content(method_kind, response.status) && response.body_kind != BODY_NONE) { ret RESPONSE_BODY_FORBIDDEN; }
     if (response.body_kind == BODY_READER) {
         if (response.body_reader.trailers != ?response.trailers
@@ -345,8 +345,8 @@ pub fun validate_committed_response(response: *Response, method_kind: method.Kin
         || response.body_reader != response.committed_body_reader
         || response.body_writer != response.committed_body_writer
         || !response_status_allowed(method_kind, response.status)
-        || !field.validate(?response.fields, configured.response_fields, false)
-        || !field.validate(?response.trailers, configured.response_trailers, true)
+        || !field.bounded(?response.fields, configured.response_fields)
+        || !field.bounded(?response.trailers, configured.response_trailers)
         || (!status.permits_content(method_kind, response.status) && response.body_kind != BODY_NONE)) { ret false; }
     if (response.body_kind == BODY_READER) {
         ret response.body_reader.trailers == ?response.trailers
@@ -383,7 +383,7 @@ pub fun append_informational(informationals: *Informationals, information: *Info
     configured: Limits) InformStatus {
     if (informationals == nil || information == nil || !informationals.valid
         || !status.is_informational(information.status)
-        || !field.validate(?information.fields, configured.informational_fields, false)) { ret INFORM_INVALID; }
+        || !field.bounded(?information.fields, configured.informational_fields)) { ret INFORM_INVALID; }
     if (informationals.len >= informationals.max_count) { ret INFORM_COUNT_LIMIT; }
     if (informationals.len >= informationals.capacity)  { ret INFORM_STORAGE_LIMIT; }
     informationals.items[informationals.len] = @information;

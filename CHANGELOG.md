@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- `field.bounded` tells whether a block of fields agrees with its storage and is within a bound, without reading a field (#288).
+
+### Changed
+
+- A block of fields is read once as it is built and once as it is sent, and the layers between check its counts and limits alone (#288). `append` and the parsers read every byte that comes in, and the HTTP/1, HTTP/2 and HTTP/3 encoders read every byte that goes out, as before. Only a host that writes `Fields.items` itself can tell: `validate_request`, `commit_response`, `validate_committed_response`, `append_informational` and `framing` no longer report a byte that may not be sent, and the encoder refuses the message instead.
+
 ## [0.30.3] - 2026-12-24
 
 ### Changed

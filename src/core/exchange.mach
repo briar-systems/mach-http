@@ -212,8 +212,8 @@ fun outcome_error(request: body.Progress, response: body.Progress) str {
 }
 
 fun collections_valid(exchange: *Exchange) bool {
-    ret field.validate(?exchange.request.fields, exchange.limits.request_fields, false)
-        && field.validate(?exchange.request.trailers, exchange.limits.request_trailers, true)
+    ret field.bounded(?exchange.request.fields, exchange.limits.request_fields)
+        && field.bounded(?exchange.request.trailers, exchange.limits.request_trailers)
         && message.validate_committed_response(exchange.response, exchange.request.method.kind, exchange.limits);
 }
 
