@@ -487,13 +487,6 @@ fun round16(bytes: usize) usize {
     ret (bytes + 15) & ~(15::usize);
 }
 
-fun line_bytes(limits: parser.Limits) usize {
-    var bytes: usize = limits.max_start_line;
-    if (bytes < limits.max_header_line) { bytes = limits.max_header_line; }
-    if (bytes < limits.max_chunk_line)  { bytes = limits.max_chunk_line; }
-    ret bytes;
-}
-
 fun product(a: usize, b: usize, output: *usize) bool {
     if (a != 0 && b > (-1)::usize / a) { ret false; }
     @output = a * b;
@@ -602,7 +595,6 @@ fun make_pool(server: *Server) bool {
     val connections: usize     = server.configured.max_connections;
     val per_slot:    usize     = connections * configured.max_pipeline;
     val field_bytes: usize     = $size_of(field.Field);
-    add_class(server, line_bytes(configured.parser), per_slot);
     add_class(server, configured.slot_storage_bytes, per_slot);
     add_class(server, configured.parser.max_headers * field_bytes, per_slot);
     add_class(server, configured.parser.max_trailers * field_bytes, per_slot);
@@ -618,8 +610,7 @@ fun make_pool(server: *Server) bool {
     pool_config.initial_slots = connections * 4;
     if (!buffers.init(?server.pool, pool_config, ?server.allocator)) { ret false; }
     server.source = buffers.source(?server.pool);
-    val slot_set: usize = measure(server, line_bytes(configured.parser), LANE_REQUEST)
-        + measure(server, configured.slot_storage_bytes, LANE_REQUEST)
+    val slot_set: usize = measure(server, configured.slot_storage_bytes, LANE_REQUEST)
         + measure(server, configured.parser.max_headers * field_bytes, LANE_REQUEST)
         + measure(server, configured.parser.max_trailers * field_bytes, LANE_REQUEST)
         + measure(server, configured.slot_scratch_bytes, LANE_REQUEST);

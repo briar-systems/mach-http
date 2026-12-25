@@ -15,10 +15,17 @@ the engine. An initialized engine holds no buffer. `Config` sizes what it borrow
 | --- | --- | --- |
 | read buffer | `read_bytes` | from readability until its input is consumed |
 | write buffer | `write_bytes` | while output is staged or in flight |
-| slot set | line, `slot_storage_bytes`, header and trailer fields, `slot_scratch_bytes` | while the slot is live |
+| slot set | `slot_storage_bytes`, header and trailer fields, `slot_scratch_bytes` | while the slot is live |
 
 Slot sets are charged to `slot_lane` and the read and write buffers to
 `connection_lane`. A slot set is taken all or nothing.
+
+A line is read into the slot's storage and its parts stay there, so one field may be as
+long as `max_header_bytes` allows. `slot_storage_bytes` holds the request line, the
+fields and the trailers as they are on the wire, and a chunk line on its way through.
+The sum of `max_target_bytes`, `max_header_bytes` and `max_trailer_bytes` is enough for
+that with the default limits. A message that outgrows it is refused with
+`ERROR_STORAGE_LIMIT`.
 
 An idle connection waits with `transport.readable`, which lends the transport no
 buffer. The read buffer is taken only when that wait completes, and `submit_read`

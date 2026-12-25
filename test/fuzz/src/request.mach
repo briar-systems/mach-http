@@ -15,12 +15,10 @@ use std.types.bool.true;
 use std.types.option.opt;
 use std.types.size.usize;
 
-val LINE:     usize = 8192;
 val STORAGE:  usize = 32768;
 val FIELDS:   usize = 100;
 val TRAILERS: usize = 32;
 
-var line:     [LINE]u8;
 var storage:  [STORAGE]u8;
 var fields:   [FIELDS]field.Field;
 var trailers: [TRAILERS]field.Field;
@@ -31,11 +29,11 @@ pub fun head(kind: parser.Kind, request_method: method.Kind, data: *u8, len: usi
     p: *parser.Parser) bool {
     var ok: bool = false;
     if (kind == parser.REQUEST) {
-        ok = parser.init_request(p, ?line[0], LINE, ?storage[0], STORAGE,
+        ok = parser.init_request(p, ?storage[0], STORAGE,
             ?fields[0], FIELDS, ?trailers[0], TRAILERS, parser.limits_default());
     }
     or {
-        ok = parser.init_response(p, request_method, ?line[0], LINE, ?storage[0], STORAGE,
+        ok = parser.init_response(p, request_method, ?storage[0], STORAGE,
             ?fields[0], FIELDS, ?trailers[0], TRAILERS, parser.limits_default());
     }
     if (!ok || len == 0) { ret false; }
