@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.32.0] - 2026-12-25
+
 ### Added
 
 - `send_response` of `h2.connection` and `h3.connection` takes a response's status and the same `field.Fields` that `h1.connection.prepare_response` takes, and leaves out the fields only HTTP/1 has. A host no longer builds a list with a `:status` in front. `section.response_bytes` and `encoded_bytes` tell how large the outbound HPACK and QPACK limits have to be for what a response's own limits allow.
