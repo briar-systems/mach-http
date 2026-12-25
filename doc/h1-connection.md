@@ -75,9 +75,11 @@ connection is quiet. The wait is armed again as soon as the transport reports th
 connection readable, or input is buffered, while no slot is live. A started slot
 takes over with its own header and request deadlines. A memory refusal neither
 restarts nor clears the wait. When the wait expires, `tick` fails the connection
-with `ERROR_HEADER_TIMEOUT`. `memory_blocked` stays as it was at that moment, so a
-host can count memory timeouts separately from slow clients. A client has no
-request wait.
+with `ERROR_HEADER_TIMEOUT`. `Engine.refused` stays as it was at that moment, so a
+host can count memory timeouts separately from slow clients. It holds one refusal for
+each of the read buffer, the write buffer and the slot set, and each lasts until the
+engine asks for that one again. `memory_blocked` says whether there is any. A client
+has no request wait.
 
 `next_deadline` returns the earliest deadline `tick` would enforce, with `active` false
 when none applies: an uninitialized engine, or a tunnel, closing, closed or failed
