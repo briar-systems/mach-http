@@ -21,17 +21,23 @@ val ENCODED:     usize = 65536;
 val FIELDS:      usize = 100;
 val STORAGE:     usize = 65536;
 
-var entries:        [ENTRIES]qpack.Entry;
-var table_storage:  [CAPACITY]u8;
-var table_scratch:  [CAPACITY]u8;
-var instruction:    [INSTRUCTION]u8;
-var scratch:        [SCRATCH]u8;
-var section_items:  [SECTIONS]qpack.Section;
-var references:     [REFERENCES]qpack.Reference;
-var encoded:        [ENCODED]u8;
-var fields:         [FIELDS]field.Field;
-var storage:        [STORAGE]u8;
-var field_scratch:  [SCRATCH]u8;
+var entries:       [ENTRIES]qpack.Entry;
+var table_storage: [CAPACITY]u8;
+var table_scratch: [CAPACITY]u8;
+var instruction:   [INSTRUCTION]u8;
+var scratch:       [SCRATCH]u8;
+var section_items: [SECTIONS]qpack.Section;
+var references:    [REFERENCES]qpack.Reference;
+var encoded:       [ENCODED]u8;
+var fields:        [FIELDS]field.Field;
+var storage:       [STORAGE]u8;
+
+# what the section decoder starts with, so that sections outgrow it
+val SMALL_FIELDS:  usize = 3;
+val SMALL_STORAGE: usize = 32;
+
+var small_fields:   [SMALL_FIELDS]field.Field;
+var small_storage:  [SMALL_STORAGE]u8;
 var encoder_output: [256]u8;
 var encoder_refs:   [FIELDS]u64;
 
@@ -338,7 +344,7 @@ pub fun answer_field_section(data: *u8, len: usize) verdict.Verdict {
     var decoder: qpack.FieldDecoder;
     decoder.initialized = false;
     if (!qpack.field_decoder_init(?decoder, ?table, ?sections, 0, ?encoded[0], ENCODED,
-        ?fields[0], FIELDS, ?storage[0], STORAGE, ?field_scratch[0], SCRATCH,
+        ?small_fields[0], SMALL_FIELDS, ?small_storage[0], SMALL_STORAGE,
         qpack.limits_default())) {
         ret verdict.violated("qpack: the field decoder refused its configuration");
     }
@@ -346,8 +352,15 @@ pub fun answer_field_section(data: *u8, len: usize) verdict.Verdict {
     val half:  usize        = size / 2;
     val first: qpack.Decode = qpack.field_decoder_feed(?decoder, ?data[offset], half, false);
     if (first.status != qpack.DECODE_NEED_INPUT) { ret verdict.violated("qpack: a partial section was not buffered"); }
-    val result: qpack.Decode = qpack.field_decoder_feed(?decoder, ?data[offset + half],
+    var result: qpack.Decode = qpack.field_decoder_feed(?decoder, ?data[offset + half],
         size - half, true);
+    if (result.status == qpack.DECODE_NEED_ROOM) {
+        if (result.consumed != 0 || !qpack.field_decoder_widen(?decoder, ?encoded[0], ENCODED,
+            ?fields[0], FIELDS, ?storage[0], STORAGE)) {
+            ret verdict.violated("qpack: a section that needs room could not be moved");
+        }
+        result = qpack.field_decoder_feed(?decoder, ?data[offset + half], size - half, true);
+    }
     var after: u64 = 0;
     if (!table_digest(?table, ?after) || before != after) {
         ret verdict.violated("qpack: decoding a field section changed the dynamic table");
@@ -362,9 +375,9 @@ pub fun answer_field_section(data: *u8, len: usize) verdict.Verdict {
         var bytes: usize = 0;
         var i:     usize = 0;
         for (i < result.count) {
-            val item: field.Field = fields[i];
-            if (!verdict.view_inside(item.name, ?storage[0], decoder.storage_length)
-                || !verdict.view_inside(item.value, ?storage[0], decoder.storage_length)) {
+            val item: field.Field = decoder.fields[i];
+            if (!verdict.view_inside(item.name, decoder.storage, decoder.storage_length)
+                || !verdict.view_inside(item.value, decoder.storage, decoder.storage_length)) {
                 ret verdict.violated("qpack: a decoded field lies outside the decoder's storage");
             }
             bytes = bytes + item.name.len + item.value.len + 32;
@@ -384,6 +397,14 @@ pub fun answer_field_section(data: *u8, len: usize) verdict.Verdict {
             ret verdict.violated("qpack: a cancelled blocked section kept its slot");
         }
         ret verdict.answered(verdict.mix(outcome, 0x200));
+    }
+    if (result.status == qpack.DECODE_DROPPED) {
+        if (result.count != 0 || sections.count != 0
+            || (result.error != qpack.ERROR_FIELD_LIMIT
+            && result.error != qpack.ERROR_STRING_LIMIT)) {
+            ret verdict.violated("qpack: a section was dropped within its limits");
+        }
+        ret verdict.answered(verdict.mix(outcome, 0x400));
     }
     if (result.status != qpack.DECODE_ERROR || result.error == qpack.ERROR_NONE
         || sections.count != 0) {

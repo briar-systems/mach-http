@@ -42,7 +42,8 @@ frame header is the one on the wire and its payload is exactly its length, an
 http/3 frame refused from the wire is never refused as a misused parser and one
 that carries a single integer fails with exactly the error its payload calls
 for, a huffman string or an integer is exactly the encoding of what it decoded to, a
-refused header block leaves the dynamic table as it was, an encoder instruction
+refused header block leaves the dynamic table as it was, a dropped one leaves
+the table that decoding it does, an encoder instruction
 answers the entry it made, a decoder-stream instruction is taken exactly when
 RFC 9204 allows it, a stream preface is refused exactly when it duplicates a
 critical stream or pushes from a client, a completed text message is utf-8, a

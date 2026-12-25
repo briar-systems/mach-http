@@ -12,6 +12,8 @@ use std.types.string.str_view;
 use std.types.view;
 
 fwd huffman_decode:             huffman.decode;
+fwd huffman_decoded_length:     huffman.decoded_length;
+fwd HUFFMAN_REFUSED:            huffman.REFUSED;
 fwd huffman_encode:             huffman.encode;
 fwd huffman_encode_lower:       huffman.encode_lower;
 fwd huffman_encoded_size:       huffman.encoded_size;
@@ -29,6 +31,7 @@ pub val ERROR_HEADER_LIMIT: Error = 7;
 pub val ERROR_TABLE_LIMIT:  Error = 8;
 pub val ERROR_TABLE_UPDATE: Error = 9;
 pub val ERROR_OUTPUT:       Error = 10;
+pub val ERROR_ROOM:         Error = 11;
 
 pub rec Limits {
     max_dynamic_table_bytes: usize;
@@ -77,6 +80,14 @@ pub def DecodeStatus: u8;
 pub val DECODE_NEED_INPUT: DecodeStatus = 1;
 pub val DECODE_COMPLETE:   DecodeStatus = 2;
 pub val DECODE_ERROR:      DecodeStatus = 3;
+# the block needs more room than the decoder's buffers have, and less than its
+# limits allow. nothing was taken: give it larger ones with `decoder_widen`, or
+# give the block up with `decoder_drop`, and feed the same input again
+pub val DECODE_NEED_ROOM: DecodeStatus = 4;
+# the whole block was read and the table holds what it inserted, but its fields
+# were dropped: they are past a limit, which `error` names, or the block had been
+# given up and `error` is ERROR_NONE
+pub val DECODE_DROPPED: DecodeStatus = 5;
 
 pub rec Decode {
     status:   DecodeStatus;
@@ -128,6 +139,7 @@ pub rec Decoder {
     update_required:    bool;
     update_satisfied:   bool;
     required_min_bytes: usize;
+    dropping:           bool;
     finished:           bool;
     error:              Error;
     initialized:        bool;
@@ -576,6 +588,9 @@ fun shadow_commit(shadow: *Shadow) bool {
     ret shadow.table.bytes == shadow.bytes;
 }
 
+# the buffers may be smaller than the limits, and are asked for again when a
+# block outgrows them. `storage` must hold any entry of the table, so that a
+# block can be read to its end whatever becomes of its fields
 pub fun decoder_init(decoder: *Decoder, table: *DynamicTable,
     encoded: *u8, encoded_capacity: usize, fields: *field.Field,
     field_capacity: usize, storage: *u8, storage_capacity: usize,
@@ -584,7 +599,8 @@ pub fun decoder_init(decoder: *Decoder, table: *DynamicTable,
         || encoded == nil || encoded_capacity == 0
         || encoded_capacity > limits.max_encoded_block_bytes
         || fields == nil || field_capacity == 0 || storage == nil
-        || storage_capacity == 0 || pending_capacity < limits.max_header_count
+        || storage_capacity == 0
+        || (pending_capacity < limits.max_header_count && pending_capacity < field_capacity)
         || !shadow_init(?decoder.shadow, table, pending, pending_capacity)) { ret false; }
     decoder.limits             = limits;
     decoder.table              = table;
@@ -602,10 +618,60 @@ pub fun decoder_init(decoder: *Decoder, table: *DynamicTable,
     decoder.update_required    = table.requires_update;
     decoder.update_satisfied   = !table.requires_update;
     decoder.required_min_bytes = table.required_min_bytes;
+    decoder.dropping           = false;
     decoder.finished           = false;
     decoder.error              = ERROR_NONE;
     decoder.initialized        = true;
     ret true;
+}
+
+# moves an unfinished block to larger buffers, copying what was fed of it
+# ---
+# ret: false, and nothing changed, when a buffer is missing or smaller than the
+#      one it replaces, or the block is finished
+pub fun decoder_widen(decoder: *Decoder, encoded: *u8, encoded_capacity: usize,
+    fields: *field.Field, field_capacity: usize, storage: *u8, storage_capacity: usize,
+    pending: *Entry, pending_capacity: usize) bool {
+    if (decoder == nil || !decoder.initialized || decoder.finished
+        || encoded == nil || encoded_capacity < decoder.encoded_capacity
+        || fields == nil || field_capacity < decoder.field_capacity
+        || storage == nil || storage_capacity < decoder.storage_capacity
+        || pending == nil
+        || (pending_capacity < decoder.limits.max_header_count
+        && pending_capacity < field_capacity)) { ret false; }
+    if (encoded != decoder.encoded) {
+        memory.raw_copy(encoded, decoder.encoded, decoder.encoded_length);
+    }
+    decoder.encoded                 = encoded;
+    decoder.encoded_capacity        = encoded_capacity;
+    decoder.fields                  = fields;
+    decoder.field_capacity          = field_capacity;
+    decoder.storage                 = storage;
+    decoder.storage_capacity        = storage_capacity;
+    decoder.shadow.pending          = pending;
+    decoder.shadow.pending_capacity = pending_capacity;
+    ret true;
+}
+
+# gives an unfinished block up: the rest is still fed, for the table's sake, and
+# it ends in DECODE_DROPPED
+pub fun decoder_drop(decoder: *Decoder) bool {
+    if (decoder == nil || !decoder.initialized || decoder.finished) { ret false; }
+    decoder.dropping = true;
+    ret true;
+}
+
+# puts the decoder back to before its block was decoded. the table was not
+# touched, since a block's inserts are applied when all of it is good
+fun decoder_rewind(decoder: *Decoder) {
+    val pending:  *Entry = decoder.shadow.pending;
+    val capacity: usize  = decoder.shadow.pending_capacity;
+    shadow_init(?decoder.shadow, decoder.table, pending, capacity);
+    decoder.field_count      = 0;
+    decoder.storage_length   = 0;
+    decoder.header_bytes     = 0;
+    decoder.saw_field        = false;
+    decoder.update_satisfied = !decoder.update_required;
 }
 
 fun decoder_fail(decoder: *Decoder, error: Error, consumed: usize) Decode {
@@ -615,10 +681,19 @@ fun decoder_fail(decoder: *Decoder, error: Error, consumed: usize) Decode {
         count: decoder.field_count, bytes: decoder.header_bytes, error: error};
 }
 
+# why a string of `length` bytes cannot be stored, or ERROR_NONE when it can
+fun string_refusal(decoder: *Decoder, length: usize) Error {
+    if (length > decoder.limits.max_string_bytes)                        { ret ERROR_STRING_LIMIT; }
+    if (length <= decoder.storage_capacity - decoder.storage_length)     { ret ERROR_NONE; }
+    if (decoder.storage_capacity < decoder.limits.max_header_list_bytes) { ret ERROR_ROOM; }
+    ret ERROR_STRING_LIMIT;
+}
+
 fun decoder_copy(decoder: *Decoder, source: view.View) StringResult {
-    if (!view_valid(source) || source.len > decoder.limits.max_string_bytes
-        || source.len > decoder.storage_capacity - decoder.storage_length) {
-        ret StringResult{value: view.view(nil, 0), next: 0, error: ERROR_STRING_LIMIT};
+    var refusal: Error = ERROR_STRING_LIMIT;
+    if (view_valid(source)) { refusal = string_refusal(decoder, source.len); }
+    if (refusal != ERROR_NONE) {
+        ret StringResult{value: view.view(nil, 0), next: 0, error: refusal};
     }
     val start: usize = decoder.storage_length;
     memory.raw_copy(?decoder.storage[start], source.data, source.len);
@@ -649,16 +724,20 @@ fun decode_string(decoder: *Decoder, input: *u8,
         val available: usize = decoder.storage_capacity - start;
         val written:   usize = huffman.decode(?input[decoded_length.next], encoded_length,
             ?decoder.storage[start], available, decoder.limits.max_string_bytes);
-        if (written == (-1)::usize) {
-            ret StringResult{value: view.view(nil, 0), next: offset, error: ERROR_HUFFMAN};
+        if (written == huffman.REFUSED) {
+            val length: usize = huffman.decoded_length(?input[decoded_length.next],
+                encoded_length);
+            var refusal: Error = ERROR_HUFFMAN;
+            if (length != huffman.REFUSED) { refusal = string_refusal(decoder, length); }
+            ret StringResult{value: view.view(nil, 0), next: offset, error: refusal};
         }
         decoder.storage_length = start + written;
         ret StringResult{value: view.view(?decoder.storage[start], written),
             next: decoded_length.next + encoded_length, error: ERROR_NONE};
     }
-    if (encoded_length > decoder.limits.max_string_bytes
-        || encoded_length > decoder.storage_capacity - start) {
-        ret StringResult{value: view.view(nil, 0), next: offset, error: ERROR_STRING_LIMIT};
+    val refusal: Error = string_refusal(decoder, encoded_length);
+    if (refusal != ERROR_NONE) {
+        ret StringResult{value: view.view(nil, 0), next: offset, error: refusal};
     }
     memory.raw_copy(?decoder.storage[start], ?input[decoded_length.next], encoded_length);
     decoder.storage_length = start + encoded_length;
@@ -671,10 +750,10 @@ fun decoder_add_field(decoder: *Decoder, name: view.View, value: view.View,
     val size: usize = entry_size(name, value);
     if (size == (-1)::usize || size > decoder.limits.max_header_list_bytes
         || decoder.header_bytes > decoder.limits.max_header_list_bytes - size
-        || decoder.field_count >= decoder.field_capacity
         || decoder.field_count >= decoder.limits.max_header_count) {
         ret ERROR_HEADER_LIMIT;
     }
+    if (decoder.field_count >= decoder.field_capacity) { ret ERROR_ROOM; }
     decoder.fields[decoder.field_count] = field.Field{
         name: name, value: value, sensitive: sensitive
     };
@@ -703,9 +782,8 @@ fun decode_block(decoder: *Decoder) Error {
             if (source.name.len == 0) { ret ERROR_INDEX; }
             val name:  StringResult = decoder_copy(decoder, source.name);
             val value: StringResult = decoder_copy(decoder, source.value);
-            if (name.error != ERROR_NONE || value.error != ERROR_NONE) {
-                ret ERROR_STRING_LIMIT;
-            }
+            if (name.error != ERROR_NONE)  { ret name.error; }
+            if (value.error != ERROR_NONE) { ret value.error; }
             val error: Error = decoder_add_field(decoder, name.value, value.value,
                 source.sensitive);
             if (error != ERROR_NONE) { ret error; }
@@ -785,6 +863,133 @@ fun decode_block(decoder: *Decoder) Error {
     ret ERROR_NONE;
 }
 
+fun need_room() Decode {
+    ret Decode{status: DECODE_NEED_ROOM, consumed: 0, count: 0, bytes: 0, error: ERROR_ROOM};
+}
+
+# ends a block whose fields nobody gets
+# ---
+# reason: the limit it is past, or ERROR_NONE for one that was given up
+fun finish_dropped(decoder: *Decoder, consumed: usize, reason: Error) Decode {
+    decoder.dropping = true;
+    val error: Error = drop_block(decoder);
+    if (error != ERROR_NONE) { ret decoder_fail(decoder, error, consumed); }
+    decoder.finished = true;
+    ret Decode{status: DECODE_DROPPED, consumed: consumed, count: 0, bytes: 0, error: reason};
+}
+
+# one string of a dropped block: its length, and its bytes in `storage` when
+# they fit there after the `used` bytes
+rec Dropped {
+    length: usize;
+    next:   usize;
+    error:  Error;
+}
+
+fun drop_string(decoder: *Decoder, offset: usize, used: usize) Dropped {
+    if (offset >= decoder.encoded_length) { ret Dropped{error: ERROR_INPUT}; }
+    val compressed: bool    = (decoder.encoded[offset] & 0x80) != 0;
+    val prefix:     Integer = decode_integer(decoder.encoded, decoder.encoded_length, offset, 7);
+    if (prefix.error != ERROR_NONE) { ret Dropped{error: prefix.error}; }
+    if (prefix.value > (decoder.encoded_length - prefix.next)::u64) {
+        ret Dropped{error: ERROR_INPUT};
+    }
+    val bytes: usize = prefix.value::usize;
+    val input: *u8   = ?decoder.encoded[prefix.next];
+    var room:  usize = 0;
+    if (used < decoder.storage_capacity) { room = decoder.storage_capacity - used; }
+    var length: usize = bytes;
+    if (compressed) {
+        length = huffman.decoded_length(input, bytes);
+        if (length == huffman.REFUSED) { ret Dropped{error: ERROR_HUFFMAN}; }
+        if (length != 0 && length <= room) {
+            huffman.decode(input, bytes, ?decoder.storage[used], room, room);
+        }
+    }
+    or (length != 0 && length <= room) {
+        memory.raw_copy(?decoder.storage[used], input, length);
+    }
+    ret Dropped{length: length, next: prefix.next + bytes, error: ERROR_NONE};
+}
+
+# reads a block for the table alone. its inserts go straight into the table, so
+# one this fails on leaves the table changed. any failed block ends the
+# connection, and the table with it
+fun drop_block(decoder: *Decoder) Error {
+    val table:  *DynamicTable = decoder.table;
+    var offset: usize         = 0;
+    for (offset < decoder.encoded_length) {
+        val first: u8 = decoder.encoded[offset];
+
+        # a table size update, which only a block's start may hold
+        if ((first & 0xe0) == 0x20) {
+            if (decoder.saw_field) { ret ERROR_TABLE_UPDATE; }
+            val size: Integer = decode_integer(decoder.encoded, decoder.encoded_length, offset, 5);
+            if (size.error != ERROR_NONE) { ret size.error; }
+            if (size.value > decoder.limits.max_dynamic_table_bytes::u64
+                || !table_set_max(table, size.value::usize)) { ret ERROR_TABLE_LIMIT; }
+            decoder.update_satisfied = true;
+            offset                   = size.next;
+            cnt;
+        }
+        if (decoder.update_required && !decoder.update_satisfied) { ret ERROR_TABLE_UPDATE; }
+        decoder.saw_field = true;
+
+        # an indexed field changes nothing
+        var prefix: u8 = 4;
+        if ((first & 0x80) != 0)    { prefix = 7; }
+        or ((first & 0xc0) == 0x40) { prefix = 6; }
+        val index: Integer = decode_integer(decoder.encoded, decoder.encoded_length, offset, prefix);
+        if (index.error != ERROR_NONE) { ret index.error; }
+        offset = index.next;
+        if (index.value >= (STATIC_END + table.count)::u64
+            || (prefix == 7 && index.value == 0)) { ret ERROR_INDEX; }
+        if (prefix == 7) { cnt; }
+
+        # the name is copied, since an insert moves the entries it may come from
+        var name_length: usize = 0;
+        if (index.value == 0) {
+            val name: Dropped = drop_string(decoder, offset, 0);
+            if (name.error != ERROR_NONE) { ret name.error; }
+            if (name.length == 0)         { ret ERROR_INPUT; }
+            name_length = name.length;
+            offset      = name.next;
+        }
+        or {
+            var source: Entry = static_entry(index.value::usize);
+            if (index.value >= STATIC_END::u64) {
+                source = table.items[index.value::usize - STATIC_END];
+            }
+            name_length = source.name.len;
+            if (name_length > decoder.storage_capacity) { ret ERROR_ROOM; }
+            memory.raw_copy(decoder.storage, source.name.data, name_length);
+        }
+        val value: Dropped = drop_string(decoder, offset, name_length);
+        if (value.error != ERROR_NONE) { ret value.error; }
+        offset = value.next;
+        if (prefix != 6) { cnt; }
+
+        # an entry past the table's size empties it, whatever the entry holds. any
+        # other must have fitted, or the table would no longer match the peer's
+        if (name_length > table.max_bytes || value.length > table.max_bytes - name_length
+            || name_length + value.length + 32 > table.max_bytes) {
+            table_clear(table);
+            cnt;
+        }
+        if (name_length + value.length > decoder.storage_capacity) { ret ERROR_ROOM; }
+        if (!table_insert(table, view.view(decoder.storage, name_length),
+            view.view(?decoder.storage[name_length], value.length), false)) {
+            ret ERROR_TABLE_LIMIT;
+        }
+    }
+    if (decoder.update_required) {
+        if (!decoder.update_satisfied) { ret ERROR_TABLE_UPDATE; }
+        table.requires_update    = false;
+        table.required_min_bytes = table.allowed_max_bytes;
+    }
+    ret ERROR_NONE;
+}
+
 pub fun decoder_feed(decoder: *Decoder, input: *u8,
     input_length: usize, final: bool) Decode {
     if (decoder == nil || !decoder.initialized || decoder.finished
@@ -794,9 +999,11 @@ pub fun decoder_feed(decoder: *Decoder, input: *u8,
         invalid.error  = ERROR_STATE;
         ret invalid;
     }
-    if (input_length > decoder.encoded_capacity - decoder.encoded_length
-        || input_length > decoder.limits.max_encoded_block_bytes - decoder.encoded_length) {
+    if (input_length > decoder.limits.max_encoded_block_bytes - decoder.encoded_length) {
         ret decoder_fail(decoder, ERROR_INPUT, 0);
+    }
+    if (input_length > decoder.encoded_capacity - decoder.encoded_length) {
+        ret need_room();
     }
     memory.raw_copy(?decoder.encoded[decoder.encoded_length], input, input_length);
     decoder.encoded_length = decoder.encoded_length + input_length;
@@ -804,7 +1011,17 @@ pub fun decoder_feed(decoder: *Decoder, input: *u8,
         ret Decode{status: DECODE_NEED_INPUT, consumed: input_length,
             count: 0, bytes: 0, error: ERROR_NONE};
     }
+    if (decoder.dropping) { ret finish_dropped(decoder, input_length, ERROR_NONE); }
     val error: Error = decode_block(decoder);
+    if (error == ERROR_ROOM) {
+        decoder_rewind(decoder);
+        decoder.encoded_length = decoder.encoded_length - input_length;
+        ret need_room();
+    }
+    if (error == ERROR_HEADER_LIMIT || error == ERROR_STRING_LIMIT) {
+        decoder_rewind(decoder);
+        ret finish_dropped(decoder, input_length, error);
+    }
     decoder.finished = true;
     if (error != ERROR_NONE) { ret decoder_fail(decoder, error, input_length); }
     ret Decode{status: DECODE_COMPLETE, consumed: input_length,
@@ -1266,6 +1483,198 @@ test huffman__every_octet_round_trips_and_eos_and_padding_fail {
     if (huffman_encode("www.example.com", 15, ?encoded[0], 12) != 12) { ret 4; }
     encoded[11] = 0xfe;
     if (huffman_decode(?encoded[0], 12, ?decoded[0], 15, 15) != (-1)::usize) { ret 5; }
+    ret 0;
+}
+
+#[testing]
+rec DropFixture {
+    entries:       [100]Entry;
+    table_storage: [4096]u8;
+    table:         DynamicTable;
+    encoded:       [8192]u8;
+    fields:        [100]field.Field;
+    storage:       [8192]u8;
+    pending:       [100]Entry;
+    decoder:       Decoder;
+}
+
+# a decoder over a table that already holds one entry, with `encoded` and
+# `storage` bytes and `fields` fields of room
+#[testing]
+fun drop_fixture(fixture: *DropFixture, encoded: usize, fields: usize, storage: usize,
+    limits: Limits) bool {
+    var decoder: Decoder;
+    var table:   DynamicTable;
+    fixture.decoder = decoder;
+    fixture.table   = table;
+    ret table_init(?fixture.table, ?fixture.entries[0], 100, ?fixture.table_storage[0],
+        4096, 4096, 4096)
+        && table_insert(?fixture.table, text("stable"), text("value"), false)
+        && decoder_init(?fixture.decoder, ?fixture.table, ?fixture.encoded[0], encoded,
+        ?fixture.fields[0], fields, ?fixture.storage[0], storage, ?fixture.pending[0],
+        fields, limits);
+}
+
+#[testing]
+fun tables_match(left: *DynamicTable, right: *DynamicTable) bool {
+    if (left.count != right.count || left.bytes != right.bytes
+        || left.max_bytes != right.max_bytes) { ret false; }
+    var i: usize = 0;
+    for (i < left.count) {
+        if (!same(left.items[i].name, right.items[i].name)
+            || !same(left.items[i].value, right.items[i].value)) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# a block that uses every representation, with an entry named by one it inserted
+#[testing]
+fun drop_block_bytes(output: *u8, capacity: usize, huffman: bool) usize {
+    var entries:       [100]Entry;
+    var table_storage: [4096]u8;
+    var table:         DynamicTable;
+    table_init(?table, ?entries[0], 100, ?table_storage[0], 4096, 4096, 4096);
+    table_insert(?table, text("stable"), text("value"), false);
+    var pending: [100]Entry;
+    var encoder: Encoder;
+    encoder_init(?encoder, ?table, output, capacity, ?pending[0], 100, limits_default());
+    if (!encoder_table_size(?encoder, 2048).ok
+        || !encoder_field(?encoder, field.Field{name: text(":method"), value: text("GET")},
+        REPRESENT_AUTO, huffman).ok
+        || !encoder_field(?encoder, field.Field{name: text("stable"), value: text("other")},
+        REPRESENT_INCREMENTAL, huffman).ok
+        || !encoder_field(?encoder, field.Field{name: text("x-new"), value: text("first")},
+        REPRESENT_INCREMENTAL, huffman).ok
+        || !encoder_field(?encoder, field.Field{name: text("x-new"), value: text("second")},
+        REPRESENT_INCREMENTAL, huffman).ok
+        || !encoder_field(?encoder, field.Field{name: text("x-new"), value: text("first")},
+        REPRESENT_AUTO, huffman).ok
+        || !encoder_field(?encoder, field.Field{name: text("cookie"), value: text("secret"),
+        sensitive: true}, REPRESENT_NEVER, huffman).ok
+        || !encoder_field(?encoder, field.Field{name: text("plain"), value: text("text")},
+        REPRESENT_WITHOUT, huffman).ok) { ret 0; }
+    val finished: Encode = encoder_finish(?encoder);
+    if (!finished.ok) { ret 0; }
+    ret finished.written;
+}
+
+test decoder__a_dropped_block_leaves_the_table_it_would_have {
+    var kept:    DropFixture;
+    var dropped: DropFixture;
+    var block:   [512]u8;
+    var pass:    i32 = 0;
+    for (pass < 2) {
+        val length: usize = drop_block_bytes(?block[0], 512, pass == 1);
+        if (length == 0) { ret pass * 10 + 1; }
+        if (!drop_fixture(?kept, 8192, 100, 8192, limits_default())
+            || decoder_feed(?kept.decoder, ?block[0], length, true).status
+            != DECODE_COMPLETE) { ret pass * 10 + 2; }
+
+        # past the field count, and then given up by the caller
+        var limits: Limits = limits_default();
+        limits.max_header_count = 3;
+        if (!drop_fixture(?dropped, 8192, 100, 8192, limits)) { ret pass * 10 + 3; }
+        val over: Decode = decoder_feed(?dropped.decoder, ?block[0], length, true);
+        if (over.status != DECODE_DROPPED || over.error != ERROR_HEADER_LIMIT || over.count != 0
+            || !tables_match(?kept.table, ?dropped.table)) { ret pass * 10 + 4; }
+        if (!drop_fixture(?dropped, 8192, 100, 8192, limits_default())
+            || !decoder_drop(?dropped.decoder)) { ret pass * 10 + 5; }
+        val given: Decode = decoder_feed(?dropped.decoder, ?block[0], length, true);
+        if (given.status != DECODE_DROPPED || given.error != ERROR_NONE
+            || !tables_match(?kept.table, ?dropped.table)) { ret pass * 10 + 6; }
+        pass = pass + 1;
+    }
+    ret 0;
+}
+
+test decoder__a_block_past_its_buffers_goes_on_in_larger_ones {
+    var kept:   DropFixture;
+    var small:  DropFixture;
+    var block:  [512]u8;
+    val length: usize = drop_block_bytes(?block[0], 512, true);
+    if (length < 20 || !drop_fixture(?kept, 8192, 100, 8192, limits_default())
+        || decoder_feed(?kept.decoder, ?block[0], length, true).status
+        != DECODE_COMPLETE) { ret 1; }
+
+    # each buffer in turn is the one that is too small
+    var encoded: [512]u8;
+    var fields:  [100]field.Field;
+    var storage: [8192]u8;
+    var pending: [100]Entry;
+    var turn:    i32 = 0;
+    for (turn < 3) {
+        var room: [3]usize = [3]usize{512, 100, 8192};
+        if (turn == 0) { room[0] = 12; }
+        if (turn == 1) { room[1] = 2; }
+        if (turn == 2) { room[2] = 30; }
+        if (!drop_fixture(?small, room[0], room[1], room[2], limits_default())
+            || decoder_feed(?small.decoder, ?block[0], 10, false).status
+            != DECODE_NEED_INPUT) { ret turn * 10 + 2; }
+        val refused: Decode = decoder_feed(?small.decoder, ?block[10], length - 10, true);
+        if (refused.status != DECODE_NEED_ROOM || refused.consumed != 0
+            || small.table.count != 1) { ret turn * 10 + 3; }
+        if (!decoder_widen(?small.decoder, ?encoded[0], 512, ?fields[0], 100, ?storage[0], 8192,
+            ?pending[0], 100)) { ret turn * 10 + 4; }
+        val decoded: Decode = decoder_feed(?small.decoder, ?block[10], length - 10, true);
+        if (decoded.status != DECODE_COMPLETE || decoded.count != 7
+            || !same(fields[6].name, text("plain")) || !same(fields[6].value, text("text"))
+            || !tables_match(?kept.table, ?small.table)) { ret turn * 10 + 5; }
+        turn = turn + 1;
+    }
+    ret 0;
+}
+
+test decoder__a_dropped_entry_past_the_table_empties_it {
+    var fixture: DropFixture;
+    var limits:  Limits = limits_default();
+    limits.max_string_bytes = 5000;
+    if (!drop_fixture(?fixture, 8192, 100, 4096, limits)
+        || !decoder_drop(?fixture.decoder)) { ret 1; }
+    # x: 5000 octets, inserted
+    var block: [5006]u8;
+    block[0] = 0x40;
+    block[1] = 1;
+    block[2] = 'x';
+    val prefix: usize = encode_integer(5000, 7, 0, ?block[3], 3);
+    if (prefix != 3) { ret 2; }
+    var i: usize = 6;
+    for (i < 5006) {
+        block[i] = 'y';
+        i        = i + 1;
+    }
+    if (decoder_feed(?fixture.decoder, ?block[0], 5006, true).status != DECODE_DROPPED
+        || fixture.table.count != 0 || fixture.table.bytes != 0) { ret 3; }
+
+    # one that the table takes and the scratch does not cannot be followed
+    if (!drop_fixture(?fixture, 8192, 100, 64, limits)
+        || !decoder_drop(?fixture.decoder)) { ret 4; }
+    encode_integer(1000, 7, 0, ?block[3], 3);
+    if (decoder_feed(?fixture.decoder, ?block[0], 1006, true).error != ERROR_ROOM) { ret 5; }
+    ret 0;
+}
+
+test decoder__a_dropped_block_still_has_to_be_valid {
+    var fixture: DropFixture;
+    val blocks:  [5][4]u8 = [5][4]u8{
+        [4]u8{0x80, 0x82, 0x82, 0x82},
+        [4]u8{0xff, 0x7f, 0x82, 0x82},
+        [4]u8{0x40, 0x01, 'x', 0x7f},
+        [4]u8{0x40, 0x81, 0x00, 0x00},
+        [4]u8{0x82, 0x20, 0x82, 0x82},
+    };
+    val errors: [5]Error = [5]Error{
+        ERROR_INDEX, ERROR_INDEX, ERROR_INPUT, ERROR_HUFFMAN, ERROR_TABLE_UPDATE
+    };
+    var i: usize = 0;
+    for (i < 5) {
+        var block: [4]u8 = blocks[i];
+        if (!drop_fixture(?fixture, 8192, 100, 8192, limits_default())
+            || !decoder_drop(?fixture.decoder)) { ret i::i32 * 10 + 1; }
+        val result: Decode = decoder_feed(?fixture.decoder, ?block[0], 4, true);
+        if (result.status != DECODE_ERROR || result.error != errors[i]) { ret i::i32 * 10 + 2; }
+        i = i + 1;
+    }
     ret 0;
 }
 

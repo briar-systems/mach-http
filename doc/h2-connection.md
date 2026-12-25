@@ -68,6 +68,12 @@ so `pending_work` reads true again for the work the refusal held back. A release
 the stream lane leaves it set, since every transient buffer is on the connection lane.
 A host that raises the budget itself drives the connection again.
 
+A head past the `hpack` limits costs only its stream. With `report_oversized` a server
+reports it as `EVENT_REQUEST_OVERSIZED` with an empty `headers`, and the host binds an
+exchange to it and answers 431 as it answers any request. Otherwise the engine resets
+the stream with ENHANCE_YOUR_CALM, as it does a response or trailers past the limits.
+A block past `max_encoded_block_bytes` ends the connection.
+
 The reserve is one inline stream. When the admitted-stream budget is full, or memory
 refuses a peer stream, the engine still decodes one refused header block
 transactionally before sending `REFUSED_STREAM`. This keeps the connection HPACK
@@ -113,6 +119,14 @@ Every per-event path costs O(changed streams), not O(capacity).
 - **Stream memory.** A stream that decodes header blocks takes its decoder set when
   it is allocated and returns it at `release_stream`. A pushed stream reserved
   locally decodes nothing and takes none.
+- **Long heads.** `first_header_count` and `first_header_bytes` are the room that set
+  has. A head that needs more borrows fields and strings as large as the `hpack`
+  limits for the rest of the stream's life, on the stream lane, which
+  `wide_footprint` measures. The connection lane lends the buffer for the block
+  itself until it is decoded, one per connection. When the stream lane has no room
+  the stream is refused. When the connection lane has none the connection ends with
+  ENHANCE_YOUR_CALM, since the block cannot be read. Zero, the default, gives every
+  stream the largest buffers from the start.
 
 Each stream also carries links for the engine's work sets. A stream is a member of
 a set exactly when its state says it has that kind of work. Every mutation that

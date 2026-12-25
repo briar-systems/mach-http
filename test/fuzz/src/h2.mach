@@ -204,6 +204,39 @@ var decoded:       [DECODED_COUNT]field.Field;
 var decoded_bytes: [DECODED_BYTES]u8;
 var pending:       [DECODED_COUNT]hpack.Entry;
 
+# what the decoder starts with, so that blocks outgrow it
+val SMALL_ENCODED: usize = 64;
+val SMALL_COUNT:   usize = 4;
+
+var small_encoded: [SMALL_ENCODED]u8;
+var small_decoded: [SMALL_COUNT]field.Field;
+var small_bytes:   [TABLE_BYTES]u8;
+var small_pending: [SMALL_COUNT]hpack.Entry;
+
+# a second table, whose decoder drops every block
+var twin_items:   [TABLE_ENTRIES]hpack.Entry;
+var twin_storage: [TABLE_BYTES]u8;
+var twin_encoded: [ENCODED]u8;
+var twin_bytes:   [TABLE_BYTES]u8;
+
+# feeds one piece, moving the block to the largest buffers if it needs them
+fun feed_growing(decoder: *hpack.Decoder, data: *u8, len: usize, final: bool) hpack.Decode {
+    val result: hpack.Decode = hpack.decoder_feed(decoder, data, len, final);
+    if (result.status != hpack.DECODE_NEED_ROOM || result.consumed != 0
+        || !hpack.decoder_widen(decoder, ?encoded[0], ENCODED, ?decoded[0], DECODED_COUNT,
+        ?decoded_bytes[0], DECODED_BYTES, ?pending[0], DECODED_COUNT)) { ret result; }
+    ret hpack.decoder_feed(decoder, data, len, final);
+}
+
+# reads a block for the twin's table alone
+fun feed_twin(table: *hpack.DynamicTable, data: *u8, len: usize) hpack.Decode {
+    var decoder: hpack.Decoder;
+    if (!hpack.decoder_init(?decoder, table, ?twin_encoded[0], ENCODED, ?small_decoded[0],
+        SMALL_COUNT, ?twin_bytes[0], TABLE_BYTES, ?small_pending[0], SMALL_COUNT,
+        hpack.limits_default()) || !hpack.decoder_drop(?decoder)) { ret hpack.Decode{}; }
+    ret hpack.decoder_feed(?decoder, data, len, true);
+}
+
 # the dynamic table's own accounting, and a fold of what it holds
 fun table_digest(table: *hpack.DynamicTable, digest: *u64) bool {
     # a lowered allowed size stands above the table until the peer's update
@@ -241,11 +274,17 @@ pub fun answer_hpack(data: *u8, len: usize) verdict.Verdict {
         TABLE_BYTES, TABLE_BYTES, TABLE_BYTES)) {
         ret verdict.violated("hpack: the table refused its configuration");
     }
+    var twin: hpack.DynamicTable;
+    hpack.table_init(?twin, ?twin_items[0], TABLE_ENTRIES, ?twin_storage[0], TABLE_BYTES,
+        TABLE_BYTES, TABLE_BYTES);
+    # an error ends a connection, and the twins part there
+    var paired: u1 = 1;
     # a peer that lowers SETTINGS_HEADER_TABLE_SIZE owes a size update first
     val allowed: usize = (data[0] & 0x0f)::usize * 256;
     if ((data[0] & 0x80) != 0 && !hpack.table_set_allowed_max(?table, allowed)) {
         ret verdict.violated("hpack: the table refused a lower allowed size");
     }
+    if ((data[0] & 0x80) != 0) { hpack.table_set_allowed_max(?twin, allowed); }
     var outcome: u64   = verdict.bucket((data[0] & 0x80)::usize);
     var offset:  usize = 1;
     var blocks:  usize = 0;
@@ -266,24 +305,39 @@ pub fun answer_hpack(data: *u8, len: usize) verdict.Verdict {
             ret verdict.violated("hpack: the dynamic table's accounting broke");
         }
         var decoder: hpack.Decoder;
-        if (!hpack.decoder_init(?decoder, ?table, ?encoded[0], ENCODED, ?decoded[0],
-            DECODED_COUNT, ?decoded_bytes[0], DECODED_BYTES, ?pending[0], DECODED_COUNT,
+        if (!hpack.decoder_init(?decoder, ?table, ?small_encoded[0], SMALL_ENCODED,
+            ?small_decoded[0], SMALL_COUNT, ?small_bytes[0], TABLE_BYTES, ?small_pending[0],
+            SMALL_COUNT,
             hpack.limits_default())) {
             ret verdict.violated("hpack: the decoder refused its configuration");
         }
         # the block arrives in two pieces, as it would across CONTINUATION frames
         val half:  usize        = size / 2;
-        val first: hpack.Decode = hpack.decoder_feed(?decoder, ?data[offset], half, false);
+        val first: hpack.Decode = feed_growing(?decoder, ?data[offset], half, false);
         if (first.status != hpack.DECODE_NEED_INPUT || first.consumed != half) {
             ret verdict.violated("hpack: a partial block was not buffered");
         }
-        val result: hpack.Decode = hpack.decoder_feed(?decoder, ?data[offset + half],
+        val result: hpack.Decode = feed_growing(?decoder, ?data[offset + half],
             size - half, true);
-        offset = offset + size;
         var after: u64 = 0;
         if (!table_digest(?table, ?after)) {
             ret verdict.violated("hpack: the dynamic table's accounting broke");
         }
+        if (paired) {
+            val dropped: hpack.Decode = feed_twin(?twin, ?data[offset], size);
+            val failed:  u1           = result.status == hpack.DECODE_ERROR;
+            if (failed != (dropped.status == hpack.DECODE_ERROR)
+                || (!failed && dropped.status != hpack.DECODE_DROPPED)) {
+                ret verdict.violated("hpack: a dropped block was not refused as a decoded one is");
+            }
+            var left: u64 = 0;
+            if (!failed && (!table_digest(?twin, ?left) || left != after
+                || twin.requires_update != table.requires_update)) {
+                ret verdict.violated("hpack: a dropped block left another dynamic table");
+            }
+            paired = !failed;
+        }
+        offset = offset + size;
         if (result.status == hpack.DECODE_COMPLETE) {
             verdict.accept();
             if (result.count != decoder.field_count) {
@@ -292,9 +346,9 @@ pub fun answer_hpack(data: *u8, len: usize) verdict.Verdict {
             var bytes: usize = 0;
             var i:     usize = 0;
             for (i < result.count) {
-                val item: field.Field = decoded[i];
-                if (!verdict.view_inside(item.name, ?decoded_bytes[0], decoder.storage_length)
-                    || !verdict.view_inside(item.value, ?decoded_bytes[0], decoder.storage_length)
+                val item: field.Field = decoder.fields[i];
+                if (!verdict.view_inside(item.name, decoder.storage, decoder.storage_length)
+                    || !verdict.view_inside(item.value, decoder.storage, decoder.storage_length)
                     || item.name.len == 0) {
                     ret verdict.violated("hpack: a decoded field lies outside the decoder's storage");
                 }
@@ -307,13 +361,22 @@ pub fun answer_hpack(data: *u8, len: usize) verdict.Verdict {
             outcome = verdict.mark(outcome, 8 + verdict.bucket(result.count));
             outcome = verdict.mark(outcome, 12 + verdict.bucket(table.count));
         }
+        or (result.status == hpack.DECODE_DROPPED) {
+            if (result.count != 0 || (result.error != hpack.ERROR_HEADER_LIMIT
+                && result.error != hpack.ERROR_STRING_LIMIT)) {
+                ret verdict.violated("hpack: a block was dropped within its limits");
+            }
+            outcome = verdict.mark(outcome, 30);
+        }
         or {
-            # decoding is transactional, so a refused block leaves the table as it was
+            # decoding is transactional unless a block is dropped, so a refused block leaves the table as it was
             if (result.status != hpack.DECODE_ERROR || result.error == hpack.ERROR_NONE
-                || before != after) {
+                || (before != after && !decoder.dropping)) {
                 ret verdict.violated("hpack: a refused block changed the dynamic table");
             }
             outcome = verdict.mark(outcome, 16 + result.error::u64);
+            # it was being dropped, so its table is no longer good for anything
+            if (decoder.dropping) { ret verdict.answered(outcome); }
         }
         blocks = blocks + 1;
     }

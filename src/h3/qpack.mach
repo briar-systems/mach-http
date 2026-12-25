@@ -30,6 +30,7 @@ pub val ERROR_DECODER_STREAM:  Error = 12;
 pub val ERROR_DECOMPRESSION:   Error = 13;
 pub val ERROR_OUTPUT:          Error = 14;
 pub val ERROR_TRUNCATED:       Error = 15;
+pub val ERROR_ROOM:            Error = 16;
 
 pub rec Limits {
     max_table_capacity:        usize;
@@ -112,6 +113,13 @@ pub val DECODE_NEED_INPUT: DecodeStatus = 1;
 pub val DECODE_BLOCKED:    DecodeStatus = 2;
 pub val DECODE_COMPLETE:   DecodeStatus = 3;
 pub val DECODE_ERROR:      DecodeStatus = 4;
+# the section needs more room than the decoder's buffers have, and less than its
+# limits allow. nothing was taken: give it larger ones with `field_decoder_widen`
+# and make the same call again
+pub val DECODE_NEED_ROOM: DecodeStatus = 5;
+# the section's fields are past the limit `error` names and were dropped. a field
+# section never changes the dynamic table, so nothing else is lost
+pub val DECODE_DROPPED: DecodeStatus = 6;
 
 pub rec Decode {
     status:                DecodeStatus;
@@ -136,13 +144,12 @@ pub rec FieldDecoder {
     storage:               *u8;
     storage_capacity:      usize;
     storage_length:        usize;
-    scratch:               *u8;
-    scratch_capacity:      usize;
     field_bytes:           usize;
     required_insert_count: u64;
     base:                  u64;
     section_slot:          usize;
     blocked:               bool;
+    unblocked:             bool;
     finished:              bool;
     error:                 Error;
     initialized:           bool;
@@ -929,6 +936,13 @@ fun integer_error(value: hpack.Integer) Error {
     ret ERROR_INPUT;
 }
 
+# the longest name or value an insert may have. no table holds a longer one
+pub fun instruction_string_bytes(limits: Limits) usize {
+    if (limits.max_table_capacity == 0)                     { ret 1; }
+    if (limits.max_table_capacity < limits.max_field_bytes) { ret limits.max_table_capacity; }
+    ret limits.max_field_bytes;
+}
+
 pub fun encoder_stream_decoder_init(decoder: *EncoderStreamDecoder,
     table: *DynamicTable, input: *u8, input_capacity: usize,
     scratch: *u8, scratch_capacity: usize, limits: Limits) bool {
@@ -936,7 +950,7 @@ pub fun encoder_stream_decoder_init(decoder: *EncoderStreamDecoder,
         || table == nil || !table.valid
         || table.max_capacity > limits.max_table_capacity || input == nil
         || input_capacity < limits.max_instruction_bytes || scratch == nil
-        || scratch_capacity / 2 < limits.max_field_bytes) { ret false; }
+        || scratch_capacity / 2 < instruction_string_bytes(limits)) { ret false; }
     decoder.limits           = limits;
     decoder.table            = table;
     decoder.input            = input;
@@ -966,7 +980,7 @@ fun parse_encoder_instruction(decoder: *EncoderStreamDecoder) Instruction {
             ret instruction_result(INSTRUCTION_ERROR, 0, 0, 0, 0, error);
         }
         val value: StringValue = decode_string(input, length, index.next, 7, 0x80,
-            decoder.scratch, decoder.scratch_capacity, decoder.limits.max_field_bytes);
+            decoder.scratch, decoder.scratch_capacity, instruction_string_bytes(decoder.limits));
         if (value.error == ERROR_INPUT) {
             ret instruction_result(INSTRUCTION_NEED_INPUT, 0, 0, 0, 0, ERROR_NONE);
         }
@@ -1001,7 +1015,7 @@ fun parse_encoder_instruction(decoder: *EncoderStreamDecoder) Instruction {
     }
     if ((first & 0xc0) == 0x40) {
         val name: StringValue = decode_string(input, length, 0, 5, 0x20,
-            decoder.scratch, decoder.scratch_capacity, decoder.limits.max_field_bytes);
+            decoder.scratch, decoder.scratch_capacity, instruction_string_bytes(decoder.limits));
         if (name.error == ERROR_INPUT) {
             ret instruction_result(INSTRUCTION_NEED_INPUT, 0, 0, 0, 0, ERROR_NONE);
         }
@@ -1010,7 +1024,7 @@ fun parse_encoder_instruction(decoder: *EncoderStreamDecoder) Instruction {
         }
         val value: StringValue = decode_string(input, length, name.next, 7, 0x80,
             ?decoder.scratch[name.value.len], decoder.scratch_capacity - name.value.len,
-            decoder.limits.max_field_bytes);
+            instruction_string_bytes(decoder.limits));
         if (value.error == ERROR_INPUT) {
             ret instruction_result(INSTRUCTION_NEED_INPUT, 0, 0, 0, 0, ERROR_NONE);
         }
@@ -1331,16 +1345,14 @@ fun decode_result(status: DecodeStatus, decoder: *FieldDecoder,
 pub fun field_decoder_init(decoder: *FieldDecoder, table: *DynamicTable,
     sections: *Sections, stream_id: u64, encoded: *u8,
     encoded_capacity: usize, fields: *field.Field, field_capacity: usize,
-    storage: *u8, storage_capacity: usize, scratch: *u8,
-    scratch_capacity: usize, limits: Limits) bool {
+    storage: *u8, storage_capacity: usize, limits: Limits) bool {
     if (decoder == nil || decoder.initialized || !limits_valid(limits)
         || table == nil || !table.valid
         || table.max_capacity > limits.max_table_capacity
         || !sections_compatible(sections, table, limits)
-        || encoded == nil || encoded_capacity < limits.max_encoded_section_bytes
-        || fields == nil || field_capacity < limits.max_field_count
-        || storage == nil || storage_capacity < limits.max_field_section_bytes
-        || scratch == nil || scratch_capacity / 2 < limits.max_field_bytes) { ret false; }
+        || encoded == nil || encoded_capacity == 0
+        || fields == nil || field_capacity == 0
+        || storage == nil || storage_capacity == 0) { ret false; }
     decoder.limits                = limits;
     decoder.table                 = table;
     decoder.sections              = sections;
@@ -1354,16 +1366,37 @@ pub fun field_decoder_init(decoder: *FieldDecoder, table: *DynamicTable,
     decoder.storage               = storage;
     decoder.storage_capacity      = storage_capacity;
     decoder.storage_length        = 0;
-    decoder.scratch               = scratch;
-    decoder.scratch_capacity      = scratch_capacity;
     decoder.field_bytes           = 0;
     decoder.required_insert_count = 0;
     decoder.base                  = 0;
     decoder.section_slot          = (-1)::usize;
     decoder.blocked               = false;
+    decoder.unblocked             = false;
     decoder.finished              = false;
     decoder.error                 = ERROR_NONE;
     decoder.initialized           = true;
+    ret true;
+}
+
+# moves an unfinished section to larger buffers, copying what was fed of it
+# ---
+# ret: false, and nothing changed, when a buffer is missing or smaller than the
+#      one it replaces, or the section is finished
+pub fun field_decoder_widen(decoder: *FieldDecoder, encoded: *u8, encoded_capacity: usize,
+    fields: *field.Field, field_capacity: usize, storage: *u8, storage_capacity: usize) bool {
+    if (decoder == nil || !decoder.initialized || decoder.finished
+        || encoded == nil || encoded_capacity < decoder.encoded_capacity
+        || fields == nil || field_capacity < decoder.field_capacity
+        || storage == nil || storage_capacity < decoder.storage_capacity) { ret false; }
+    if (encoded != decoder.encoded) {
+        memory.raw_copy(encoded, decoder.encoded, decoder.encoded_length);
+    }
+    decoder.encoded          = encoded;
+    decoder.encoded_capacity = encoded_capacity;
+    decoder.fields           = fields;
+    decoder.field_capacity   = field_capacity;
+    decoder.storage          = storage;
+    decoder.storage_capacity = storage_capacity;
     ret true;
 }
 
@@ -1380,30 +1413,70 @@ fun decoder_fail(decoder: *FieldDecoder, consumed: usize, error: Error) Decode {
     ret decode_result(DECODE_ERROR, decoder, consumed, error);
 }
 
+# why a string of `length` bytes cannot be stored, or ERROR_NONE when it can
+fun string_refusal(decoder: *FieldDecoder, length: usize) Error {
+    if (length > decoder.limits.max_field_bytes)                           { ret ERROR_STRING_LIMIT; }
+    if (length <= decoder.storage_capacity - decoder.storage_length)       { ret ERROR_NONE; }
+    if (decoder.storage_capacity < decoder.limits.max_field_section_bytes) { ret ERROR_ROOM; }
+    ret ERROR_FIELD_LIMIT;
+}
+
+# copies a table entry's name or value to the end of the section's strings
+fun store_copy(decoder: *FieldDecoder, source: view.View) StringValue {
+    val refusal: Error = string_refusal(decoder, source.len);
+    if (refusal != ERROR_NONE) { ret StringValue{error: refusal}; }
+    val output: *u8 = ?decoder.storage[decoder.storage_length];
+    memory.raw_copy(output, source.data, source.len);
+    decoder.storage_length = decoder.storage_length + source.len;
+    ret StringValue{value: view.view(output, source.len), next: 0, error: ERROR_NONE};
+}
+
+# decodes the literal at `offset` to the end of the section's strings
+fun store_string(decoder: *FieldDecoder, offset: usize, prefix: u8, huffman_bit: u8) StringValue {
+    val prefixed: hpack.Integer = decode_integer(decoder.encoded, decoder.encoded_length,
+        offset, prefix);
+    if (prefixed.error != hpack.ERROR_NONE
+        || prefixed.value > (decoder.encoded_length - prefixed.next)::u64) {
+        ret StringValue{error: ERROR_DECOMPRESSION};
+    }
+    val bytes:  usize = prefixed.value::usize;
+    val input:  *u8   = ?decoder.encoded[prefixed.next];
+    val output: *u8   = ?decoder.storage[decoder.storage_length];
+    var length: usize = bytes;
+    if ((decoder.encoded[offset] & huffman_bit) != 0) {
+        length = hpack.huffman_decode(input, bytes, output,
+            decoder.storage_capacity - decoder.storage_length, decoder.limits.max_field_bytes);
+        if (length == hpack.HUFFMAN_REFUSED) {
+            length = hpack.huffman_decoded_length(input, bytes);
+            if (length == hpack.HUFFMAN_REFUSED) { ret StringValue{error: ERROR_DECOMPRESSION}; }
+            ret StringValue{error: string_refusal(decoder, length)};
+        }
+    }
+    or {
+        val refusal: Error = string_refusal(decoder, length);
+        if (refusal != ERROR_NONE) { ret StringValue{error: refusal}; }
+        if (length != 0)           { memory.raw_copy(output, input, length); }
+    }
+    decoder.storage_length = decoder.storage_length + length;
+    ret StringValue{value: view.view(output, length), next: prefixed.next + bytes,
+        error: ERROR_NONE};
+}
+
+# adds a field whose strings are stored
 fun append_field(decoder: *FieldDecoder, name: view.View,
     value: view.View, sensitive: bool) Error {
-    if (name.len > decoder.limits.max_field_bytes
-        || value.len > decoder.limits.max_field_bytes) { ret ERROR_STRING_LIMIT; }
     val size: usize = entry_size(name, value);
     if (size == (-1)::usize || size > decoder.limits.max_field_section_bytes
         || decoder.field_bytes > decoder.limits.max_field_section_bytes - size
-        || decoder.field_count >= decoder.limits.max_field_count
-        || decoder.field_count >= decoder.field_capacity) { ret ERROR_FIELD_LIMIT; }
-    val physical: usize = name.len + value.len;
-    if (physical > decoder.storage_capacity - decoder.storage_length) {
-        ret ERROR_FIELD_LIMIT;
-    }
-    val start: usize = decoder.storage_length;
-    memory.raw_copy(?decoder.storage[start], name.data, name.len);
-    memory.raw_copy(?decoder.storage[start + name.len], value.data, value.len);
+        || decoder.field_count >= decoder.limits.max_field_count) { ret ERROR_FIELD_LIMIT; }
+    if (decoder.field_count >= decoder.field_capacity) { ret ERROR_ROOM; }
     decoder.fields[decoder.field_count] = field.Field{
-        name:      view.view(?decoder.storage[start], name.len),
-        value:     view.view(?decoder.storage[start + name.len], value.len),
+        name:      name,
+        value:     value,
         sensitive: sensitive,
     };
-    decoder.storage_length = decoder.storage_length + physical;
-    decoder.field_count    = decoder.field_count + 1;
-    decoder.field_bytes    = decoder.field_bytes + size;
+    decoder.field_count = decoder.field_count + 1;
+    decoder.field_bytes = decoder.field_bytes + size;
     ret ERROR_NONE;
 }
 
@@ -1426,95 +1499,72 @@ fun decode_field_lines(decoder: *FieldDecoder, offset: usize) Error {
     var next: usize = offset;
     for (next < decoder.encoded_length) {
         val first: u8 = decoder.encoded[next];
+
+        # how the line names its field: the bits of the index it opens with, and
+        # whether that counts in the static table or on from the base. a literal
+        # name opens with its own length
+        var prefix:    u8   = 0;
+        var fixed:     bool = false;
+        var post:      bool = false;
+        var indexed:   bool = false;
+        var sensitive: bool = false;
         if ((first & 0x80) != 0) {
-            val index: hpack.Integer = decode_integer(decoder.encoded,
-                decoder.encoded_length, next, 6);
-            if (index.error != hpack.ERROR_NONE) { ret ERROR_DECOMPRESSION; }
-            var source: *Entry = nil;
-            var fixed:  Entry;
-            if ((first & 0x40) != 0) {
-                if (index.value > 98) { ret ERROR_DECOMPRESSION; }
-                fixed  = static_entry(index.value::usize);
-                source = ?fixed;
-            }
-            or {
-                val absolute: u64 = relative_absolute(decoder.base, index.value);
-                source = dynamic_for_section(decoder, absolute);
-                if (source == nil) { ret ERROR_DECOMPRESSION; }
-            }
-            val error: Error = append_field(decoder, source.name, source.value, false);
-            if (error != ERROR_NONE) { ret error; }
-            next = index.next;
-        }
-        or ((first & 0xf0) == 0x10) {
-            val index: hpack.Integer = decode_integer(decoder.encoded,
-                decoder.encoded_length, next, 4);
-            if (index.error != hpack.ERROR_NONE) { ret ERROR_DECOMPRESSION; }
-            val source: *Entry = dynamic_for_section(decoder,
-                post_base_absolute(decoder.base, index.value));
-            if (source == nil) { ret ERROR_DECOMPRESSION; }
-            val error: Error = append_field(decoder, source.name, source.value, false);
-            if (error != ERROR_NONE) { ret error; }
-            next = index.next;
+            prefix  = 6;
+            fixed   = (first & 0x40) != 0;
+            indexed = true;
         }
         or ((first & 0xc0) == 0x40) {
+            prefix    = 4;
+            fixed     = (first & 0x10) != 0;
+            sensitive = (first & 0x20) != 0;
+        }
+        or ((first & 0xe0) == 0x20) { sensitive = (first & 0x10) != 0; }
+        or ((first & 0xf0) == 0x10) {
+            prefix  = 4;
+            post    = true;
+            indexed = true;
+        }
+        or {
+            prefix    = 3;
+            post      = true;
+            sensitive = (first & 0x08) != 0;
+        }
+
+        var name:  StringValue;
+        var value: StringValue;
+        if (prefix == 0) {
+            name = store_string(decoder, next, 3, 0x08);
+            next = name.next;
+        }
+        or {
             val index: hpack.Integer = decode_integer(decoder.encoded,
-                decoder.encoded_length, next, 4);
+                decoder.encoded_length, next, prefix);
             if (index.error != hpack.ERROR_NONE) { ret ERROR_DECOMPRESSION; }
+            next = index.next;
             var source: *Entry = nil;
-            var fixed:  Entry;
-            if ((first & 0x10) != 0) {
+            var entry:  Entry;
+            if (fixed) {
                 if (index.value > 98) { ret ERROR_DECOMPRESSION; }
-                fixed  = static_entry(index.value::usize);
-                source = ?fixed;
+                entry  = static_entry(index.value::usize);
+                source = ?entry;
             }
             or {
-                val absolute: u64 = relative_absolute(decoder.base, index.value);
+                var absolute: u64 = relative_absolute(decoder.base, index.value);
+                if (post) { absolute = post_base_absolute(decoder.base, index.value); }
                 source = dynamic_for_section(decoder, absolute);
                 if (source == nil) { ret ERROR_DECOMPRESSION; }
             }
-            val value: StringValue = decode_string(decoder.encoded,
-                decoder.encoded_length, index.next, 7, 0x80, decoder.scratch,
-                decoder.scratch_capacity, decoder.limits.max_field_bytes);
-            if (value.error != ERROR_NONE) { ret ERROR_DECOMPRESSION; }
-            val error: Error = append_field(decoder, source.name, value.value,
-                (first & 0x20) != 0);
-            if (error != ERROR_NONE) { ret error; }
-            next = value.next;
+            name = store_copy(decoder, source.name);
+            if (indexed && name.error == ERROR_NONE) { value = store_copy(decoder, source.value); }
         }
-        or ((first & 0xf0) == 0) {
-            val index: hpack.Integer = decode_integer(decoder.encoded,
-                decoder.encoded_length, next, 3);
-            if (index.error != hpack.ERROR_NONE) { ret ERROR_DECOMPRESSION; }
-            val source: *Entry = dynamic_for_section(decoder,
-                post_base_absolute(decoder.base, index.value));
-            if (source == nil) { ret ERROR_DECOMPRESSION; }
-            val value: StringValue = decode_string(decoder.encoded,
-                decoder.encoded_length, index.next, 7, 0x80, decoder.scratch,
-                decoder.scratch_capacity, decoder.limits.max_field_bytes);
-            if (value.error != ERROR_NONE) { ret ERROR_DECOMPRESSION; }
-            val error: Error = append_field(decoder, source.name, value.value,
-                (first & 0x08) != 0);
-            if (error != ERROR_NONE) { ret error; }
-            next = value.next;
+        if (name.error != ERROR_NONE) { ret name.error; }
+        if (!indexed) {
+            value = store_string(decoder, next, 7, 0x80);
+            next  = value.next;
         }
-        or ((first & 0xe0) == 0x20) {
-            val name: StringValue = decode_string(decoder.encoded,
-                decoder.encoded_length, next, 3, 0x08, decoder.scratch,
-                decoder.scratch_capacity, decoder.limits.max_field_bytes);
-            if (name.error != ERROR_NONE) { ret ERROR_DECOMPRESSION; }
-            val value: StringValue = decode_string(decoder.encoded,
-                decoder.encoded_length, name.next, 7, 0x80,
-                ?decoder.scratch[name.value.len],
-                decoder.scratch_capacity - name.value.len,
-                decoder.limits.max_field_bytes);
-            if (value.error != ERROR_NONE) { ret ERROR_DECOMPRESSION; }
-            val error: Error = append_field(decoder, name.value, value.value,
-                (first & 0x10) != 0);
-            if (error != ERROR_NONE) { ret error; }
-            next = value.next;
-        }
-        or { ret ERROR_DECOMPRESSION; }
+        if (value.error != ERROR_NONE) { ret value.error; }
+        val error: Error = append_field(decoder, name.value, value.value, sensitive);
+        if (error != ERROR_NONE) { ret error; }
     }
     ret ERROR_NONE;
 }
@@ -1564,14 +1614,21 @@ fun decode_section(decoder: *FieldDecoder) Decode {
         ret decode_result(DECODE_BLOCKED, decoder, 0, ERROR_NONE);
     }
     val error: Error = decode_field_lines(decoder, delta.next);
-    if (error != ERROR_NONE) { ret decoder_fail(decoder, 0, error); }
+    if (error == ERROR_ROOM) { ret decode_result(DECODE_NEED_ROOM, decoder, 0, ERROR_ROOM); }
+    var status: DecodeStatus = DECODE_COMPLETE;
+    if (error == ERROR_FIELD_LIMIT || error == ERROR_STRING_LIMIT) {
+        status              = DECODE_DROPPED;
+        decoder.field_count = 0;
+        decoder.field_bytes = 0;
+    }
+    or (error != ERROR_NONE) { ret decoder_fail(decoder, 0, error); }
     if (decoder.section_slot != (-1)::usize) {
         release_section(decoder.sections, decoder.section_slot);
         decoder.section_slot = (-1)::usize;
     }
     decoder.blocked  = false;
     decoder.finished = true;
-    ret decode_result(DECODE_COMPLETE, decoder, 0, ERROR_NONE);
+    ret decode_result(status, decoder, 0, error);
 }
 
 # whether the section the next bytes belong to uses the dynamic table, so its
@@ -1589,14 +1646,20 @@ pub fun field_decoder_feed(decoder: *FieldDecoder, input: *u8,
         || decoder.error != ERROR_NONE || (input == nil && length != 0)) {
         ret decode_result(DECODE_ERROR, decoder, 0, ERROR_STATE);
     }
-    if (length > decoder.encoded_capacity - decoder.encoded_length
-        || decoder.encoded_length + length > decoder.limits.max_encoded_section_bytes) {
+    if (length > decoder.limits.max_encoded_section_bytes - decoder.encoded_length) {
         ret decoder_fail(decoder, 0, ERROR_FIELD_LIMIT);
+    }
+    if (length > decoder.encoded_capacity - decoder.encoded_length) {
+        ret decode_result(DECODE_NEED_ROOM, decoder, 0, ERROR_ROOM);
     }
     memory.raw_copy(?decoder.encoded[decoder.encoded_length], input, length);
     decoder.encoded_length = decoder.encoded_length + length;
     if (!final) { ret decode_result(DECODE_NEED_INPUT, decoder, length, ERROR_NONE); }
     var result: Decode = decode_section(decoder);
+    if (result.status == DECODE_NEED_ROOM) {
+        decoder.encoded_length = decoder.encoded_length - length;
+        ret result;
+    }
     result.consumed = length;
     ret result;
 }
@@ -1609,11 +1672,14 @@ pub fun field_decoder_retry(decoder: *FieldDecoder) Decode {
     if (decoder.required_insert_count > decoder.table.insert_count) {
         ret decode_result(DECODE_BLOCKED, decoder, 0, ERROR_NONE);
     }
-    decoder.blocked = false;
-    if (decoder.section_slot != (-1)::usize) {
+    if (decoder.section_slot != (-1)::usize && !decoder.unblocked) {
         sections_unblock(decoder.sections);
+        decoder.unblocked = true;
     }
-    ret decode_section(decoder);
+    decoder.blocked = false;
+    val result: Decode = decode_section(decoder);
+    if (result.status == DECODE_NEED_ROOM) { decoder.blocked = true; }
+    ret result;
 }
 
 pub fun field_decoder_cancel(decoder: *FieldDecoder) bool {
@@ -1932,7 +1998,7 @@ test field_decoder__rfc_static_literal_split_at_every_byte {
     var scratch: [128]u8;
     var decoder: FieldDecoder;
     if (!field_decoder_init(?decoder, ?table, ?sections, 0, ?encoded[0], 512,
-        ?fields[0], 8, ?storage[0], 512, ?scratch[0], 128, limits)) { ret 3; }
+        ?fields[0], 8, ?storage[0], 512, limits)) { ret 3; }
     var block: [15]u8;
     block[0] = 0x00;
     block[1] = 0x00;
@@ -1998,7 +2064,7 @@ test encoder_stream__rfc_inserts_and_post_base_section {
     var scratch: [128]u8;
     var decoder: FieldDecoder;
     field_decoder_init(?decoder, ?table, ?sections, 4, ?encoded[0], 512,
-        ?fields[0], 8, ?storage[0], 512, ?scratch[0], 128, limits);
+        ?fields[0], 8, ?storage[0], 512, limits);
     var block: [4]u8;
     block[0] = 0x03;
     block[1] = 0x81;
@@ -2033,7 +2099,7 @@ test field_decoder__blocked_streams_bounded_and_retried {
     var scratch_one: [128]u8;
     var first:       FieldDecoder;
     field_decoder_init(?first, ?table, ?sections, 4, ?encoded_one[0], 512,
-        ?fields_one[0], 8, ?storage_one[0], 512, ?scratch_one[0], 128, limits);
+        ?fields_one[0], 8, ?storage_one[0], 512, limits);
     var block: [3]u8;
     block[0] = 0x03;
     block[1] = 0x81;
@@ -2046,7 +2112,7 @@ test field_decoder__blocked_streams_bounded_and_retried {
     var scratch_two: [128]u8;
     var second:      FieldDecoder;
     field_decoder_init(?second, ?table, ?sections, 8, ?encoded_two[0], 512,
-        ?fields_two[0], 8, ?storage_two[0], 512, ?scratch_two[0], 128, limits);
+        ?fields_two[0], 8, ?storage_two[0], 512, limits);
     if (field_decoder_feed(?second, ?block[0], 3, true).error
         != ERROR_BLOCKED_STREAMS || sections.blocked_count != 1) { ret 2; }
     table_set_capacity(?table, 220);
@@ -2220,7 +2286,7 @@ test field_decoder__limits_and_decompression_failures {
     var scratch:       [128]u8;
     var count_decoder: FieldDecoder;
     field_decoder_init(?count_decoder, ?table, ?sections, 0, ?encoded[0], 512,
-        ?fields[0], 1, ?storage[0], 512, ?scratch[0], 128, limits);
+        ?fields[0], 1, ?storage[0], 512, limits);
     var two: [4]u8;
     two[0] = 0;
     two[1] = 0;
@@ -2232,7 +2298,7 @@ test field_decoder__limits_and_decompression_failures {
     var invalid_fields: [8]field.Field;
     var invalid:        FieldDecoder;
     field_decoder_init(?invalid, ?table, ?sections, 4, ?encoded[0], 512,
-        ?invalid_fields[0], 8, ?storage[0], 512, ?scratch[0], 128, limits);
+        ?invalid_fields[0], 8, ?storage[0], 512, limits);
     var bad_index: [4]u8;
     bad_index[0] = 0;
     bad_index[1] = 0;
@@ -2243,8 +2309,7 @@ test field_decoder__limits_and_decompression_failures {
     var huffman_fields:  [8]field.Field;
     var huffman_decoder: FieldDecoder;
     field_decoder_init(?huffman_decoder, ?table, ?sections, 8,
-        ?encoded[0], 512, ?huffman_fields[0], 8, ?storage[0], 512,
-        ?scratch[0], 128, limits);
+        ?encoded[0], 512, ?huffman_fields[0], 8, ?storage[0], 512, limits);
     var eos: [8]u8;
     eos[0] = 0;
     eos[1] = 0;
@@ -2362,14 +2427,12 @@ test init__rejects_foreign_table_and_mismatched_limits {
     var field_scratch:   [128]u8;
     var foreign_decoder: FieldDecoder;
     if (field_decoder_init(?foreign_decoder, ?table_two, ?sections, 0,
-        ?encoded[0], 512, ?fields[0], 8, ?field_storage[0], 512,
-        ?field_scratch[0], 128, limits)) { ret 3; }
+        ?encoded[0], 512, ?fields[0], 8, ?field_storage[0], 512, limits)) { ret 3; }
     var section_mismatch: Limits = limits;
     section_mismatch.max_outstanding_sections = limits.max_outstanding_sections + 1;
     var policy_decoder: FieldDecoder;
     if (field_decoder_init(?policy_decoder, ?table_one, ?sections, 0,
-        ?encoded[0], 512, ?fields[0], 8, ?field_storage[0], 512,
-        ?field_scratch[0], 128, section_mismatch)) { ret 4; }
+        ?encoded[0], 512, ?fields[0], 8, ?field_storage[0], 512, section_mismatch)) { ret 4; }
     var output:          [512]u8;
     var references:      [40]u64;
     var foreign_encoder: FieldEncoder;
@@ -2489,7 +2552,7 @@ test field_encoder__names_lowercase_and_match_in_any_case {
         var scratch: [256]u8;
         var decoder: FieldDecoder;
         if (!field_decoder_init(?decoder, ?decoder_table, ?decoder_sets, 0,
-            ?block[0], 256, ?fields[0], 8, ?storage[0], 1024, ?scratch[0], 256, limits)) { ret 9; }
+            ?block[0], 256, ?fields[0], 8, ?storage[0], 1024, limits)) { ret 9; }
         val decoded: Decode = field_decoder_feed(?decoder, ?output[0], encoded.written, true);
         if (decoded.status != DECODE_COMPLETE || decoded.count != 2
             || !same(fields[0].name, text("content-type"))

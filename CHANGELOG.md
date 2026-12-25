@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+### Added
+
+- `report_oversized` in the `h2` and `h3` server configs reports a request whose head is past the limits as `EVENT_REQUEST_OVERSIZED`, so a host can answer 431 (#271). It is off by default, and the engine then resets the stream.
+- `first_header_count` and `first_header_bytes` for `h2`, and `first_field_count` and `first_section_bytes` for `h3`, set the room a stream's decoder has at first (#271). A longer head borrows buffers as large as the limits, so a host can allow large heads without holding memory for them on each stream. `wide_footprint` is what they are charged at. Zero, the default, keeps the largest buffers on every stream.
+
+### Changed
+
+- **Breaking:** `h3.qpack.field_decoder_init` takes no scratch buffer (#271). Strings are decoded where they stay, so an `h3` request set is one buffer smaller and `REQUEST_BUFFERS` is 7.
+- **Breaking:** `h2.hpack.decoder_feed` and `h3.qpack.field_decoder_feed` answer `DECODE_DROPPED`, and not `DECODE_ERROR`, for a block past a field, string or list limit, and `DECODE_NEED_ROOM` for one that outgrew buffers smaller than the limits (#271).
+
+### Fixed
+
+- A head past a limit no longer ends the whole `h2` or `h3` connection (#271). The block is read to its end, so the shared table stays in step, and only its stream is reset or answered. A block past the encoded limit still ends an `h2` connection.
+- An `h3` head whose string is over `max_field_bytes` was reported as a decompression failure (#271).
+
 ## [0.29.5] - 2026-12-24
 
 ### Fixed

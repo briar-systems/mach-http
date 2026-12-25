@@ -53,6 +53,17 @@ entry storage. It commits them only after the entire block succeeds, so malforme
 integers, indices, strings, Huffman input, or later fields never desynchronize the
 compression context.
 
+A decoder's buffers may be smaller than its limits. `DECODE_NEED_ROOM` says a block
+outgrew them and that nothing was taken: `decoder_widen` moves the block to larger
+ones, and the same input is fed again.
+
+A block past a field, string or list limit is read to its end for the table's sake and
+answered `DECODE_DROPPED`, with the limit in `error` and no fields. `decoder_drop`
+gives a block up the same way on purpose. String storage must hold the largest table
+entry for this. A dropped block's inserts are applied as they are read, so one that then
+proves malformed leaves the table changed. A failed block ends the connection either way
+(RFC 7541 section 2.2), so never decode with a table after `DECODE_ERROR`.
+
 Limits are independent:
 
 - encoded field-block bytes
