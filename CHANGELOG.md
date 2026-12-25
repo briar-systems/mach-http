@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `h2` refuses a header block whose first table size update is above the smallest limit it was given (#273). Only a host that lowers `SETTINGS_HEADER_TABLE_SIZE` and raises it again on a live connection could meet one.
+
 ## [0.30.2] - 2026-12-24
 
 ### Fixed
