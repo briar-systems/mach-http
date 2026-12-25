@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.30.1] - 2026-12-24
+
 ### Added
 
 - `outbound_hpack` in the `h2` config bounds the header blocks a connection sends apart from the ones it receives (#278). Left zero, `hpack` bounds both as before.
