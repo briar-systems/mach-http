@@ -5,6 +5,7 @@ use http.core.exchange;
 use http.core.field;
 use http.core.head;
 use http.core.message;
+#[testing]
 use http.core.method;
 use http.core.records;
 use http.core.section;
@@ -387,45 +388,47 @@ pub rec Stream {
     outbound_body_bytes:      u64;
     outbound_body_chunks:     usize;
     outbound_body_forbidden:  bool;
-    qpack_blocked:            bool;
-    retry_pending:            bool;
-    remote_end_reported:      bool;
-    held:                     bool;
-    held_kind:                EventKind;
-    held_data:                *u8;
-    held_length:              usize;
-    held_end_stream:          bool;
-    output_length:            usize;
-    output_offset:            usize;
-    output_end_stream:        bool;
-    exchange:                 *exchange.Exchange;
-    reset_code:               u64;
-    slot:                     usize;
-    next_free:                usize;
-    index_position:           usize;
-    ready_next:               usize;
-    queued:                   bool;
-    read_parked:              bool;
-    write_parked:             bool;
-    probe_pending:            bool;
-    blocked_listed:           bool;
-    blocked_required:         u64;
-    blocked_next:             usize;
-    blocked_prev:             usize;
-    exchange_listed:          bool;
-    exchange_next:            usize;
-    exchange_prev:            usize;
-    probe:                    u8;
-    chunks:                   [8]buffers.Chunk;
-    chunk_count:              usize;
-    memory_held:              bool;
-    owes_ack:                 bool;
-    owes_cancel:              bool;
-    starved:                  bool;
-    starved_next:             usize;
-    moved:                    bool;
-    moved_prev:               usize;
-    moved_next:               usize;
+    # its request is a HEAD, so the response may state a length and carries no body
+    asks_head:           bool;
+    qpack_blocked:       bool;
+    retry_pending:       bool;
+    remote_end_reported: bool;
+    held:                bool;
+    held_kind:           EventKind;
+    held_data:           *u8;
+    held_length:         usize;
+    held_end_stream:     bool;
+    output_length:       usize;
+    output_offset:       usize;
+    output_end_stream:   bool;
+    exchange:            *exchange.Exchange;
+    reset_code:          u64;
+    slot:                usize;
+    next_free:           usize;
+    index_position:      usize;
+    ready_next:          usize;
+    queued:              bool;
+    read_parked:         bool;
+    write_parked:        bool;
+    probe_pending:       bool;
+    blocked_listed:      bool;
+    blocked_required:    u64;
+    blocked_next:        usize;
+    blocked_prev:        usize;
+    exchange_listed:     bool;
+    exchange_next:       usize;
+    exchange_prev:       usize;
+    probe:               u8;
+    chunks:              [8]buffers.Chunk;
+    chunk_count:         usize;
+    memory_held:         bool;
+    owes_ack:            bool;
+    owes_cancel:         bool;
+    starved:             bool;
+    starved_next:        usize;
+    moved:               bool;
+    moved_prev:          usize;
+    moved_next:          usize;
 }
 
 pub rec Engine[T] {
@@ -799,6 +802,7 @@ fun reset_stream(stream: *Stream, memory_value: StreamMemory) {
     stream.inbound_body_bytes       = 0;
     stream.inbound_body_chunks      = 0;
     stream.inbound_body_forbidden   = false;
+    stream.asks_head                = false;
     stream.outbound_has_length      = false;
     stream.outbound_declared_length = 0;
     stream.outbound_body_bytes      = 0;
@@ -2838,14 +2842,14 @@ fun finish_headers[T](engine: *Engine[T], stream: *Stream,
         stream.trailers_received = true;
     }
     or (kind != HEADER_INFORMATIONAL) {
+        if (kind == HEADER_REQUEST) { stream.asks_head = section.asks_head(?block); }
         stream.initial_headers_received = true;
         stream.final_headers_received   = true;
         stream.inbound_has_length       = block.has_content_length;
         stream.inbound_declared_length  = block.content_length;
         stream.inbound_body_forbidden   = kind == HEADER_RESPONSE
             && (block.status == status.NO_CONTENT || block.status == status.NOT_MODIFIED
-            || (stream.exchange != nil
-            && stream.exchange.request.method.kind == method.HEAD));
+            || stream.asks_head);
     }
     ret hold_headers[T](engine, stream, event_kind, block);
 }
@@ -3235,8 +3239,7 @@ fun send_section[T](engine: *Engine[T], id: u64, outbound: *section.Outbound,
         || (kind == HEADER_INFORMATIONAL && end_stream)
         || (kind == HEADER_TRAILERS && !end_stream)
         || (end_stream && block.has_content_length && block.content_length != 0
-        && !(kind == HEADER_RESPONSE && stream.exchange != nil
-        && stream.exchange.request.method.kind == method.HEAD)
+        && !(kind == HEADER_RESPONSE && stream.asks_head)
         && !(kind == HEADER_RESPONSE && block.status == status.NOT_MODIFIED))
         || (kind == HEADER_TRAILERS && stream.outbound_has_length
         && stream.outbound_body_bytes != stream.outbound_declared_length)) {
@@ -3276,13 +3279,13 @@ fun send_section[T](engine: *Engine[T], id: u64, outbound: *section.Outbound,
     }
     or (kind == HEADER_TRAILERS) { stream.trailers_sent = true; }
     or (kind != HEADER_INFORMATIONAL) {
+        if (kind == HEADER_REQUEST) { stream.asks_head = section.asks_head(?block); }
         stream.initial_headers_sent     = true;
         stream.outbound_has_length      = block.has_content_length;
         stream.outbound_declared_length = block.content_length;
         stream.outbound_body_forbidden  = kind == HEADER_RESPONSE
             && (block.status == status.NO_CONTENT || block.status == status.NOT_MODIFIED
-            || (stream.exchange != nil
-            && stream.exchange.request.method.kind == method.HEAD));
+            || stream.asks_head);
     }
     engine.output_streams = engine.output_streams + 1;
     wake_stream[T](engine, stream);
@@ -3458,7 +3461,7 @@ fun handle_fin[T](engine: *Engine[T], stream: *Stream) Event {
         ret base_event[T](engine, EVENT_NONE);
     }
     if (!stream.final_headers_received || stream.qpack_blocked
-        || (stream.inbound_has_length
+        || (stream.inbound_has_length && !stream.inbound_body_forbidden
         && stream.inbound_body_bytes != stream.inbound_declared_length)) {
         ret stream_failure[T](engine, stream, H3_REQUEST_INCOMPLETE);
     }
@@ -5090,6 +5093,38 @@ test limits__message_collections_independent {
         EVENT_STREAM_ERROR, 32);
     if (target_rejected.code != H3_EXCESSIVE_LOAD
         || target_fixture.io.close_calls != 0) { ret 10; }
+    ret 0;
+}
+
+# a response may state the length a GET's would have had, and end with its head
+test send_headers__a_head_request_gets_a_length_and_no_body {
+    var kinds: [2]method.Kind = [2]method.Kind{method.HEAD, method.GET};
+    var i:     usize          = 0;
+    for (i < 2) {
+        var client: Fixture;
+        if (!make_fixture(?client, CLIENT, test_config())
+            || client_handshake(?client).kind != EVENT_SETTINGS) { ret 1; }
+        val id:     u64     = open_request[TestTransport](?client.engine, nil);
+        val stream: *Stream = stream_for[TestTransport](?client.engine, id);
+        if (stream == nil) { ret 2; }
+        var items: [4]field.Field;
+        items[0] = field.Field{name: view.view(":method", 7), value: method.from_kind(kinds[i]).token};
+        items[1] = field.Field{name: view.view(":scheme", 7), value: view.view("https", 5)};
+        items[2] = field.Field{name: view.view(":authority", 10), value: view.view("a.test", 6)};
+        items[3] = field.Field{name: view.view(":path", 5), value: view.view("/", 1)};
+        if (send_headers[TestTransport](?client.engine, id, ?items[0], 4, true,
+            false).status != OFFER_OUTPUT) { ret 3; }
+        # one HEADERS frame with :status 200 and content-length 5, then the end
+        var bytes: [8]u8 = [8]u8{0x01, 0x06, 0x00, 0x00, 0xd9, 0x54, 0x01, '5'};
+        wire_feed(?client.io, test_wire(?client.io, stream.transport_stream), ?bytes[0], 8, true);
+        val answered: Event = drive(?client, EVENT_RESPONSE_HEADERS, 32);
+        if (answered.kind != EVENT_RESPONSE_HEADERS || answered.headers.content_length != 5
+            || !release_event[TestTransport](?client.engine, id, answered.generation)) { ret 4; }
+        var last: EventKind = EVENT_STREAM_END;
+        if (kinds[i] == method.GET)                { last = EVENT_STREAM_ERROR; }
+        if (drive(?client, last, 32).kind != last) { ret 5; }
+        i = i + 1;
+    }
     ret 0;
 }
 

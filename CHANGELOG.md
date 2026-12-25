@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.32.2] - 2026-12-25
+
+### Fixed
+
+- The response to a client's `HEAD` over HTTP/2 or HTTP/3 may state a `content-length` where no exchange is bound to its stream. The engines take the method from the head of the request, where they asked the bound exchange, so a client without one had the response refused. HTTP/3 refused it either way, and a 304 that states one. #301
+
 ## [0.32.1] - 2026-12-25
 
 ### Added

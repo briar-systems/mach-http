@@ -51,6 +51,14 @@ fun is_name(name: view.View, literal: *u8, length: usize) bool {
     ret same_view(name, view.view(literal, length));
 }
 
+# whether a request's head asks for the head of its response alone
+# ---
+# block: the request's head, as a section
+# ret:   true for a HEAD, whose response may state a length and carries no body
+pub fun asks_head(block: *Block) bool {
+    ret view.view_eq_str(block.method, "HEAD");
+}
+
 # a received name must match exactly, while a caller's name may use any case
 fun name_is(name: view.View, inbound: bool, literal: *u8, length: usize) bool {
     if (inbound) { ret is_name(name, literal, length); }
