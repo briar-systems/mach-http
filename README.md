@@ -14,7 +14,7 @@ upgrade and HTTP/2 or HTTP/3 extended CONNECT. The HTTP/2 frame, HPACK, connecti
 and stream engines are complete. HTTP/3 frame, SETTINGS, critical-stream, QPACK,
 connection, and request-stream engines are complete.
 Programs that make requests use
-[mach-fetch](https://github.com/briar-systems/mach-fetch), which drives these engines.
+[mach-fetch](https://github.com/briar-systems/mach-fetch), which speaks HTTP/1.1 today.
 
 ## Design
 

@@ -1,7 +1,7 @@
 [project]
 id = "http"
 mach = "^8"
-version = "0.30.4"
+version = "0.31.0"
 src = "src"
 work = "out/{target.name}/{profile.name}"
 

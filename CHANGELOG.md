@@ -2,9 +2,11 @@
 
 ## [Unreleased]
 
+## [0.31.0] - 2026-12-25
+
 ### Removed
 
-- `http.client` and its modules `client`, `dns`, `memory`, `policy`, `pool` and `url` (#291). Programs that make requests use mach-fetch, which drives the protocol engines. The engines' client role stays.
+- `http.client` and its modules `client`, `dns`, `memory`, `policy`, `pool` and `url` (#291). The engines' client role stays. Programs that make requests use mach-fetch, which speaks HTTP/1.1 today and does not follow redirects or use a proxy (briar-systems/mach-fetch#16).
 
 ## [0.30.4] - 2026-12-24
 
