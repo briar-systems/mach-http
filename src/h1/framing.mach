@@ -392,6 +392,25 @@ pub fun request(version: message.Version, fields: *field.Fields) Plan {
     ret none(keep_alive);
 }
 
+# whether a response makes its connection a tunnel, which has no message framing
+pub fun opens_tunnel(code: status.Status, request_method: method.Kind) bool {
+    ret request_method == method.CONNECT && code >= 200 && code < 300;
+}
+
+fun tunnel_plan() Plan {
+    ret Plan{mode: FRAME_TUNNEL, length: 0, keep_alive: false,
+        transfer_coded: false, error: FRAME_OK};
+}
+
+# the framing of a response as it is read. what one that opens a tunnel says of a body is
+# ignored, which a client has to do (rfc 9110 section 9.3.6)
+pub fun received_response(version: message.Version, code: status.Status,
+    request_method: method.Kind, fields: *field.Fields) Plan {
+    if (opens_tunnel(code, request_method)) { ret tunnel_plan(); }
+    ret response(version, code, request_method, fields);
+}
+
+# the framing of a response as it is written
 pub fun response(version: message.Version, code: status.Status, request_method: method.Kind,
     fields: *field.Fields) Plan {
     if (!status.valid(code)) { ret error_plan(FRAME_INVALID_VERSION); }
@@ -401,7 +420,7 @@ pub fun response(version: message.Version, code: status.Status, request_method: 
     var keep_alive:    bool;
     val framing_error: Error = inspect(version, fields, ?has_length, ?length, ?transfer, ?keep_alive);
     if (framing_error != FRAME_OK) { ret error_plan(framing_error); }
-    val tunnel:   bool = request_method == method.CONNECT && code >= 200 && code < 300;
+    val tunnel:   bool = opens_tunnel(code, request_method);
     val bodyless: bool = request_method == method.HEAD || status.is_informational(code)
         || code == status.NO_CONTENT || code == status.RESET_CONTENT || code == status.NOT_MODIFIED;
     if (transfer.present && (code == status.NO_CONTENT || code == status.RESET_CONTENT
@@ -412,10 +431,7 @@ pub fun response(version: message.Version, code: status.Status, request_method: 
         || (code == status.RESET_CONTENT && length != 0))) {
         ret error_plan(FRAME_FORBIDDEN_CONTENT_LENGTH);
     }
-    if (tunnel) {
-        ret Plan{mode: FRAME_TUNNEL, length: 0, keep_alive: false,
-            transfer_coded: false, error: FRAME_OK};
-    }
+    if (tunnel)   { ret tunnel_plan(); }
     if (bodyless) { ret none(keep_alive); }
     if (transfer.present) {
         if (transfer.final_chunked) {

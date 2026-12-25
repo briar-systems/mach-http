@@ -6,6 +6,10 @@
 
 - `http.core.date` reads and writes the dates that fields carry, and `http.core.retry_after` reads how long a response asks to wait. #306
 
+### Fixed
+
+- A successful response to CONNECT is read whatever it says of a body, where one with `content-length` or `transfer-encoding` was refused. #308
+
 ## [0.32.3] - 2026-12-25
 
 ### Added
