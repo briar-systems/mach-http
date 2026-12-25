@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `h1.parser.Limits.header_fields` holds a message's header block to field limits of the caller's, which the parsed block then carries. A field past them is reported as a limit. Left zeroed, a name and a value may each be as long as a line, as before. #298
+
 ## [0.32.0] - 2026-12-25
 
 ### Added

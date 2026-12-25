@@ -64,6 +64,20 @@ pub val ERROR_INCOMPLETE:               Error = 22;
 pub val ERROR_TARGET_LIMIT:             Error = 23;
 pub val ERROR_HEADER_COUNT_LIMIT:       Error = 24;
 
+# what one message may hold
+# ---
+# max_start_line:    bytes of the start line
+# max_method_bytes:  bytes of a request's method
+# max_target_bytes:  bytes of a request's target
+# max_header_line:   bytes of one header or trailer line
+# max_header_bytes:  bytes of all header lines, their line ends included
+# max_headers:       header fields
+# max_trailer_bytes: bytes of all trailer lines, their line ends included
+# max_trailers:      trailer fields
+# max_chunk_line:    bytes of a chunk's size and extensions
+# max_body_bytes:    bytes of the decoded body
+# header_fields:     what the parsed header block is held to and carries as its
+#                    limits. zeroed, the limits above stand for it
 pub rec Limits {
     max_start_line:    usize;
     max_method_bytes:  usize;
@@ -75,6 +89,7 @@ pub rec Limits {
     max_trailers:      usize;
     max_chunk_line:    usize;
     max_body_bytes:    u64;
+    header_fields:     field.Limits;
 }
 
 pub rec Parsed {
@@ -152,6 +167,14 @@ fun limits_valid(limits: Limits) bool {
         && limits.max_header_bytes != 0 && limits.max_headers != 0
         && limits.max_trailer_bytes != 0 && limits.max_trailers != 0
         && limits.max_chunk_line != 0 && limits.max_body_bytes != 0;
+}
+
+# the limits of the parsed header block: the caller's own, or as long as a line
+# for each name and value
+fun header_fields(configured: Limits) field.Limits {
+    if (configured.header_fields.max_count != 0) { ret configured.header_fields; }
+    ret field.limits(configured.max_headers, configured.max_header_bytes,
+        configured.max_header_line, configured.max_header_line);
 }
 
 fun line_limit(parser: *Parser) usize {
@@ -496,11 +519,16 @@ fun parse_field_line(parser: *Parser, trailers: bool) bool {
     if (trailers) { added = field.append_trailer(?parser.parsed.trailers, item); }
     or            { added = field.append(?parser.parsed.fields, item); }
     if (added != field.ADD_OK) {
-        # a field too many is a limit, where any other is not one a peer may send
+        # a field too many or too long is a limit, where any other is not one a
+        # peer may send
         var error: Error = field_error(trailers);
         if (!trailers && (added == field.ADD_COUNT_LIMIT || added == field.ADD_STORAGE_LIMIT)) {
             error = ERROR_HEADER_COUNT_LIMIT;
         }
+        or (!trailers && (added == field.ADD_NAME_LIMIT || added == field.ADD_VALUE_LIMIT)) {
+            error = ERROR_HEADER_LINE_LIMIT;
+        }
+        or (!trailers && added == field.ADD_BYTE_LIMIT) { error = ERROR_HEADER_BYTES_LIMIT; }
         fail(parser, error);
         ret false;
     }
@@ -683,8 +711,7 @@ fun init_common(parser: *Parser, kind: Kind, request_method: method.Kind,
     parser.error_offset            = 0;
     parser.parsed.kind             = kind;
     parser.parsed.fields           = field.init(fields, field_capacity,
-        field.limits(configured.max_headers, configured.max_header_bytes,
-        configured.max_header_line, configured.max_header_line));
+        header_fields(configured));
     parser.parsed.trailers = field.init(trailers, trailer_capacity,
         field.limits(configured.max_trailers, configured.max_trailer_bytes,
         configured.max_header_line, configured.max_header_line));
@@ -1051,6 +1078,35 @@ test feed__body_and_line_limits_fail_at_their_own_boundaries {
     val long_header: str = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
     if (feed(?parser, long_header, str_len(long_header)).status != PARSE_ERROR
         || parser.error != ERROR_HEADER_LINE_LIMIT) { ret 4; }
+    ret 0;
+}
+
+#[testing]
+fun answered_within(limits: field.Limits, input: str, parser: *Parser) Error {
+    var configured: Limits = limits_default();
+    configured.header_fields = limits;
+    var storage:  [32768]u8;
+    var fields:   [100]field.Field;
+    var trailers: [32]field.Field;
+    if (!init_response(parser, method.GET, ?storage[0], 32768,
+        ?fields[0], 100, ?trailers[0], 32, configured)) { ret ERROR_STATE; }
+    val fed: Feed = feed(parser, input, str_len(input));
+    if (fed.status == PARSE_ERROR)                             { ret parser.error; }
+    if (!field.validate(?parser.parsed.fields, limits, false)) { ret ERROR_INVALID_FIELD; }
+    ret ERROR_NONE;
+}
+
+test feed__header_fields_are_held_to_the_callers_limits {
+    val input:  str = "HTTP/1.1 204 No Content\r\nAge: 12\r\nServer: abcdef\r\n\r\n";
+    var parser: Parser;
+    # the block a caller gets passes the check against the limits it gave
+    if (answered_within(field.limits(2, 17, 6, 6), input, ?parser) != ERROR_NONE) { ret 1; }
+
+    # one past each of them is a limit reached, and not a field that is malformed
+    if (answered_within(field.limits(1, 17, 6, 6), input, ?parser) != ERROR_HEADER_COUNT_LIMIT) { ret 2; }
+    if (answered_within(field.limits(2, 16, 6, 6), input, ?parser) != ERROR_HEADER_BYTES_LIMIT) { ret 3; }
+    if (answered_within(field.limits(2, 17, 5, 6), input, ?parser) != ERROR_HEADER_LINE_LIMIT)  { ret 4; }
+    if (answered_within(field.limits(2, 17, 6, 5), input, ?parser) != ERROR_HEADER_LINE_LIMIT)  { ret 5; }
     ret 0;
 }
 
