@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.30.4] - 2026-12-24
+
 ### Added
 
 - `field.bounded` tells whether a block of fields agrees with its storage and is within a bound, without reading a field (#288).
