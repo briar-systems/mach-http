@@ -22,7 +22,6 @@ point of the library. Each directory pairs with a row of the registry in
 | `websocket-upgrade` | `websocket.negotiation.server` and `accept_key`, over http/1.1 and extended CONNECT |
 | `websocket-response` | `websocket.negotiation.validate_h1_response` and `validate_extended_response` |
 | `router` | `router.router.dispatch` and `decode_capture` against a fixed route table |
-| `url` | `client.url.parse`, which reads a redirect's Location |
 
 Most boundaries read the input as the bytes of their wire. A few read it as a
 small script: `hpack` is a table-setting byte and then header blocks, each a
@@ -47,9 +46,9 @@ the table that decoding it does, an encoder instruction
 answers the entry it made, a decoder-stream instruction is taken exactly when
 RFC 9204 allows it, a stream preface is refused exactly when it duplicates a
 critical stream or pushes from a client, a completed text message is utf-8, a
-negotiated handshake carries what RFC 6455 or RFC 8441 requires, a route
-capture never decodes to a separator or a dot segment, and an accepted url is
-its parts laid end to end. Breaking any of these is a finding.
+negotiated handshake carries what RFC 6455 or RFC 8441 requires, and a route
+capture never decodes to a separator or a dot segment. Breaking any of these is
+a finding.
 
 Each input is copied so that it ends on the last byte before an unreadable page
 (`std.allocator.testing`), so a parser that reads one byte past its input
