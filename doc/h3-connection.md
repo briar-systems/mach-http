@@ -127,11 +127,9 @@ table that empties, after a capacity of zero, gives its memory back and keeps it
 insert count.
 
 `init` takes the first record chunk and its index, and a refusal there fails `init`.
-At `config_default` an idle engine holds 8,256 bytes on x86_64: eight 1,000-byte
-records and a 16-entry index. A request set is 218,160 bytes. Records live in
-`http.core.records` chunks, so a record never moves once handed out. When the table
-grows, the index is rebuilt at the new size. The table never shrinks while the
-connection lives.
+Records live in an `http.core.streams` table, so a record never moves once handed out.
+When the table grows, it takes an index of the new size. The table never shrinks while
+the connection lives.
 
 `connection_footprint(source, configured)` is the most `source` charges the
 connection lane at once, with every row above at its peak. A lane with this budget
@@ -248,14 +246,13 @@ and blocked-stream allowances smaller than local maxima narrow the outbound enco
 
 Every per-event path costs O(streams with news), not O(stream capacity).
 
-- Stream lookup by id is an open-addressed hash of the id into the borrowed index
-  with linear probing. Removal leaves a tombstone, found in
-  O(1) through the position each stream records. The index is rebuilt in place once
-  tombstones pass a quarter of its capacity, so removal stays amortized O(1).
-  `stream_for` and every call that names a stream id are O(1).
-- Free records form an intrusive list, extended whenever the table grows, so
-  allocation and release are O(1) apart from a growth step. Growth rebuilds the index
-  once per doubling. Generations advance on every allocation.
+- `http.core.streams` finds a stream by its id, so `stream_for` and every call that
+  names a stream id are O(1) expected. The index is open-addressed and at most half
+  full. A removal moves up what probed past it, so it leaves nothing behind and the
+  index is never rebuilt but to grow.
+- Free records form a list, extended whenever the table grows, so allocation and
+  release are O(1) apart from a growth step, which fills a larger index once per
+  doubling. Generations advance on every allocation.
 - Streams with engine-side work sit on an intrusive FIFO. A stream is queued when it
   holds an event to re-emit, has buffered unparsed input, has request output or a
   FIN to submit that is not parked on a blocked write, owes a retry after GOAWAY,

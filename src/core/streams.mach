@@ -1,0 +1,557 @@
+# the streams of a multiplexed connection: found by id, and kept on lists
+#
+# an engine keeps its own stream record, which embeds an `Entry` and one `Link` for
+# each list the engine has. the table hands out records, borrowed in chunks that
+# double and never move, and finds an entry by its stream's id. it grows on demand,
+# never shrinks, and leaves how many streams are allowed to the engine.
+#
+# entries point into their records, so a table and the engine around it stay in
+# place while they are in use.
+
+use http.core.records;
+use std.allocator;
+use std.memory.buffers;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+
+# the place of an entry that no id finds
+pub val UNFILED: usize = (-1)::usize;
+
+val LEAST_PLACES: usize = 8;
+
+# a stream's membership of one list
+pub rec Link {
+    prev:   *Entry;
+    next:   *Entry;
+    listed: bool;
+}
+
+# what the table and the lists know of one stream
+# ---
+# record:    the engine's record this entry is part of
+# links:     the record's links, one for each kind of list
+# id:        the id it is filed under
+# place:     where the index holds it, or UNFILED
+# next_free: the entry behind it among the free ones
+pub rec Entry {
+    record:    ptr;
+    links:     *Link;
+    id:        u64;
+    place:     usize;
+    next_free: *Entry;
+}
+
+# makes a record of uninitialized bytes ready to be handed out, and answers its
+# entry, which `entry_init` has set
+pub def PrepareFun: fun(ptr) *Entry;
+
+rec Place {
+    id:    u64;
+    entry: *Entry;
+}
+
+# ---
+# records: every stream record
+# extra:   how many entries may be filed whose records are the engine's own
+# prepare: makes a new record ready
+# places:  the open-addressed index, at most half full
+# size:    how many places it has, a power of two
+# chunk:   the buffer under the index
+# free:    the records nobody took, lowest first when new
+pub rec Table {
+    records: records.Records;
+    extra:   usize;
+    prepare: PrepareFun;
+    places:  *Place;
+    size:    usize;
+    chunk:   buffers.Chunk;
+    free:    *Entry;
+}
+
+# streams in the order they joined, or in one the engine inserts them by
+# ---
+# kind:  which of an entry's links this list uses
+# count: how many streams are on it
+pub rec List {
+    kind:  usize;
+    head:  *Entry;
+    tail:  *Entry;
+    count: usize;
+}
+
+# an entry of `record`, filed nowhere and on no list
+pub fun entry_init(entry: *Entry, record: ptr, links: *Link, kinds: usize) {
+    @entry = Entry{record: record, links: links, id: 0, place: UNFILED, next_free: nil};
+    var kind: usize = 0;
+    for (kind < kinds) {
+        links[kind] = Link{prev: nil, next: nil, listed: false};
+        kind        = kind + 1;
+    }
+}
+
+# an empty table, which takes no memory until it first grows
+# ---
+# record_size: bytes per record
+# first:       records in the first chunk, rounded up to a power of two
+# extra:       entries the engine files whose records are its own
+# ret:         whether the shape is valid
+pub fun make(table: *Table, record_size: usize, first: usize, extra: usize,
+    prepare: PrepareFun) bool {
+    if (table == nil || prepare == nil) { ret false; }
+    var blank: Table;
+    @table        = blank;
+    table.extra   = extra;
+    table.prepare = prepare;
+    ret records.make(?table.records, record_size, first);
+}
+
+# the most records a table whose first chunk holds `first` can grow to
+pub fun limit(first: usize) usize {
+    ret records.limit(first);
+}
+
+# how many records there are, taken and free
+pub fun capacity(table: *Table) usize {
+    ret table.records.capacity;
+}
+
+# the record at `index`, below `capacity`, whether it is taken or free
+pub fun at(table: *Table, index: usize) ptr {
+    ret records.at(?table.records, index);
+}
+
+# how many places an index of `entries` has, so that half of them stay empty
+fun size_for(entries: usize) usize {
+    var size: usize = LEAST_PLACES;
+    for (size < 2 * entries) { size = size * 2; }
+    ret size;
+}
+
+fun index_request(entries: usize, lane: u8) buffers.Request {
+    ret buffers.Request{bytes: size_for(entries) * $size_of(Place), align: 0, lane: lane,
+        secret: false};
+}
+
+# one more chunk of records and an index for them all, or nothing
+# ---
+# register: on a refusal the pool may lift, register the account for one wake-up
+# ret:      the source's answer. a table grown before gave its old index back to `lane`
+pub fun grow(table: *Table, source: *buffers.Source, account: *buffers.Account, lane: u8,
+    register: bool) buffers.Acquired {
+    var requests: [2]buffers.Request;
+    requests[0] = records.next_request(?table.records, lane);
+    if (requests[0].bytes == 0) {
+        var refused: buffers.Acquired;
+        refused.status = buffers.Status.blocked{};
+        refused.reason = buffers.Reason.budget{};
+        ret refused;
+    }
+    val before: usize = table.records.capacity;
+    val after:  usize = before + requests[0].bytes / table.records.element_size;
+    requests[1] = index_request(after + table.extra, lane);
+    var chunks: [2]buffers.Chunk;
+    val got:    buffers.Acquired = buffers.source_acquire_n(source, account, ?requests[0], 2,
+        ?chunks[0], register);
+    if (!(sel got.status.ok)) { ret got; }
+
+    # the new records are free, and the lowest is taken first
+    records.attach(?table.records, chunks[0]);
+    var index: usize = after;
+    for (index > before) {
+        index = index - 1;
+        give(table, table.prepare(records.at(?table.records, index)));
+    }
+
+    # every filed entry moves to the new index
+    val old:      *Place        = table.places;
+    val old_size: usize         = table.size;
+    val held:     buffers.Chunk = table.chunk;
+    table.places = chunks[1].data::*Place;
+    table.size   = size_for(after + table.extra);
+    table.chunk  = chunks[1];
+    var place: usize = 0;
+    for (place < table.size) {
+        table.places[place] = Place{id: 0, entry: nil};
+        place               = place + 1;
+    }
+    place = 0;
+    for (place < old_size) {
+        if (old[place].entry != nil) { file(table, old[place].entry, old[place].id); }
+        place = place + 1;
+    }
+    if (old != nil) { buffers.source_release(source, account, held); }
+    ret got;
+}
+
+# gives every record and the index back, leaving a table that `make` has to shape again
+pub fun destroy(table: *Table, source: *buffers.Source, account: *buffers.Account) {
+    records.destroy(?table.records, source, account);
+    if (table.places != nil) { buffers.source_release(source, account, table.chunk); }
+    table.places = nil;
+    table.size   = 0;
+    table.free   = nil;
+}
+
+# adds the most `source` charges for a table grown to `most` records to `total`. its
+# last step holds the index before beside the new one
+# ---
+# ret: false when the source would refuse any of it
+pub fun measure(source: *buffers.Source, record_size: usize, first: usize, extra: usize,
+    most: usize, lane: u8, total: *usize) bool {
+    var shape: records.Records;
+    if (!records.make(?shape, record_size, first)) { ret false; }
+    var none:   buffers.Chunk;
+    var before: usize = 0;
+    for (shape.capacity < most) {
+        before = shape.capacity;
+        if (!charged(source, records.next_request(?shape, lane), total)) { ret false; }
+        records.attach(?shape, none);
+    }
+    ret charged(source, index_request(shape.capacity + extra, lane), total)
+        && (before == 0 || charged(source, index_request(before + extra, lane), total));
+}
+
+fun charged(source: *buffers.Source, request: buffers.Request, total: *usize) bool {
+    if (request.bytes == 0) { ret false; }
+    val bytes: usize = buffers.source_measure(source, request);
+    @total = @total + bytes;
+    ret bytes != 0;
+}
+
+# a free record's entry, or nil when the table has to grow first
+pub fun take(table: *Table) *Entry {
+    val entry: *Entry = table.free;
+    if (entry == nil) { ret nil; }
+    table.free      = entry.next_free;
+    entry.next_free = nil;
+    ret entry;
+}
+
+# puts the entry of a record from this table back among the free ones
+pub fun give(table: *Table, entry: *Entry) {
+    entry.next_free = table.free;
+    table.free      = entry;
+}
+
+fun home(table: *Table, id: u64) usize {
+    var mixed: u64 = id;
+    mixed = mixed ^ (mixed >> 33);
+    mixed = mixed * 0xff51afd7ed558ccd;
+    mixed = mixed ^ (mixed >> 33);
+    mixed = mixed * 0xc4ceb9fe1a85ec53;
+    mixed = mixed ^ (mixed >> 33);
+    ret mixed::usize & (table.size - 1);
+}
+
+# the entry filed under `id`, or nil
+pub fun find(table: *Table, id: u64) *Entry {
+    if (table.size == 0) { ret nil; }
+    var place: usize = home(table, id);
+    # at most half the places are used, so an empty one ends every search
+    for (table.places[place].entry != nil) {
+        if (table.places[place].id == id) { ret table.places[place].entry; }
+        place = (place + 1) & (table.size - 1);
+    }
+    ret nil;
+}
+
+# lets `id`, which finds nothing yet, find `entry`
+pub fun file(table: *Table, entry: *Entry, id: u64) {
+    var place: usize = home(table, id);
+    for (table.places[place].entry != nil) { place = (place + 1) & (table.size - 1); }
+    table.places[place] = Place{id: id, entry: entry};
+    entry.id            = id;
+    entry.place         = place;
+}
+
+# takes an entry out of the index. one that is not in it is left alone
+pub fun unfile(table: *Table, entry: *Entry) {
+    if (entry.place == UNFILED) { ret; }
+    val mask: usize = table.size - 1;
+    var hole: usize = entry.place;
+    var from: usize = (hole + 1) & mask;
+    entry.place = UNFILED;
+
+    # what probed past the hole moves into it, so no search stops short
+    for (table.places[from].entry != nil) {
+        val probed: usize = (from - home(table, table.places[from].id)) & mask;
+        if (probed >= ((from - hole) & mask)) {
+            table.places[hole]             = table.places[from];
+            table.places[hole].entry.place = hole;
+            hole                           = from;
+        }
+        from = (from + 1) & mask;
+    }
+    table.places[hole] = Place{id: 0, entry: nil};
+}
+
+# an empty list that uses each entry's link number `kind`
+pub fun list_make(kind: usize) List {
+    ret List{kind: kind, head: nil, tail: nil, count: 0};
+}
+
+pub fun list_has(list: *List, entry: *Entry) bool {
+    ret entry.links[list.kind].listed;
+}
+
+pub fun list_next(list: *List, entry: *Entry) *Entry {
+    ret entry.links[list.kind].next;
+}
+
+pub fun list_prev(list: *List, entry: *Entry) *Entry {
+    ret entry.links[list.kind].prev;
+}
+
+# puts `entry` behind `after`, or first when that is nil. a member keeps its place
+pub fun list_insert(list: *List, entry: *Entry, after: *Entry) {
+    val link: *Link = ?entry.links[list.kind];
+    if (link.listed) { ret; }
+    var next: *Entry = list.head;
+    if (after != nil) { next = after.links[list.kind].next; }
+    @link = Link{prev: after, next: next, listed: true};
+
+    if (after == nil) { list.head = entry; }
+    or                { after.links[list.kind].next = entry; }
+    if (next == nil)  { list.tail = entry; }
+    or                { next.links[list.kind].prev = entry; }
+    list.count = list.count + 1;
+}
+
+# puts `entry` last. a member keeps its place
+pub fun list_push(list: *List, entry: *Entry) {
+    list_insert(list, entry, list.tail);
+}
+
+# takes `entry` off, wherever it is. one that is not a member is left alone
+pub fun list_remove(list: *List, entry: *Entry) {
+    val link: *Link = ?entry.links[list.kind];
+    if (!link.listed)     { ret; }
+    if (link.prev == nil) { list.head = link.next; }
+    or                    { link.prev.links[list.kind].next = link.next; }
+    if (link.next == nil) { list.tail = link.prev; }
+    or                    { link.next.links[list.kind].prev = link.prev; }
+    @link      = Link{prev: nil, next: nil, listed: false};
+    list.count = list.count - 1;
+}
+
+# makes `entry` a member or not, last when it joins
+pub fun list_set(list: *List, entry: *Entry, member: bool) {
+    if (member) { list_push(list, entry); }
+    or          { list_remove(list, entry); }
+}
+
+# takes the first entry off, or answers nil
+pub fun list_pop(list: *List) *Entry {
+    val entry: *Entry = list.head;
+    if (entry != nil) { list_remove(list, entry); }
+    ret entry;
+}
+
+# what the index of `entries` takes
+#[testing]
+pub fun index_bytes(entries: usize) usize {
+    ret size_for(entries) * $size_of(Place);
+}
+
+# whether every filed entry is found where it says it is, and nothing else is there
+#[testing]
+pub fun sound(table: *Table, filed: usize) bool {
+    var count: usize = 0;
+    var place: usize = 0;
+    for (place < table.size) {
+        val held: Place = table.places[place];
+        if (held.entry != nil) {
+            if (held.entry.id != held.id || held.entry.place != place
+                || find(table, held.id) != held.entry) { ret false; }
+            count = count + 1;
+        }
+        place = place + 1;
+    }
+    ret count == filed && 2 * count <= table.size;
+}
+
+#[testing]
+rec TestStream {
+    number: u64;
+    entry:  Entry;
+    links:  [2]Link;
+}
+
+#[testing]
+fun test_prepare(record: ptr) *Entry {
+    val stream: *TestStream = record::*TestStream;
+    stream.number = 0;
+    entry_init(?stream.entry, record, ?stream.links[0], 2);
+    ret ?stream.entry;
+}
+
+#[testing]
+fun test_stream(entry: *Entry) *TestStream {
+    ret entry.record::*TestStream;
+}
+
+#[testing]
+rec TestTable {
+    backing: allocator.Allocator;
+    pool:    buffers.Pool;
+    source:  buffers.Source;
+    account: buffers.Account;
+    table:   Table;
+}
+
+#[testing]
+fun test_open(fixture: *TestTable, first: usize, budget: usize) bool {
+    if (!records.test_pool(?fixture.pool, ?fixture.backing, 1 << 22)) { ret false; }
+    var budgets: buffers.Budgets;
+    budgets.lanes    = 1;
+    budgets.bytes[0] = budget;
+    fixture.source   = buffers.source(?fixture.pool);
+    val opened: buffers.Reason = buffers.source_account_init(?fixture.source,
+        ?fixture.account, 1, budgets, 0);
+    ret sel opened.none && make(?fixture.table, $size_of(TestStream), first, 0, test_prepare);
+}
+
+#[testing]
+fun test_grow(fixture: *TestTable) bool {
+    val got: buffers.Acquired = grow(?fixture.table, ?fixture.source, ?fixture.account, 0, false);
+    ret sel got.status.ok;
+}
+
+# gives everything back, and tells whether nothing was left
+#[testing]
+fun test_close(fixture: *TestTable) bool {
+    destroy(?fixture.table, ?fixture.source, ?fixture.account);
+    val closed: buffers.Reason = buffers.source_account_dnit(?fixture.source, ?fixture.account);
+    ret fixture.account.held == 0 && sel closed.none && records.closed(?fixture.pool);
+}
+
+test take__growth_keeps_what_was_taken {
+    var fixture: TestTable;
+    if (!test_open(?fixture, 4, 1 << 22)) { ret 1; }
+    val table: *Table = ?fixture.table;
+    if (take(table) != nil || find(table, 1) != nil) { ret 2; }
+
+    # more than two growths, each stream found through all of them
+    var held: [40]*Entry;
+    var i:    usize = 0;
+    for (i < 40) {
+        held[i] = take(table);
+        if (held[i] == nil) {
+            if (!test_grow(?fixture)) { ret 3; }
+            held[i] = take(table);
+        }
+        file(table, held[i], i * 4);
+        test_stream(held[i]).number = i;
+        i                           = i + 1;
+    }
+    if (capacity(table) != 64 || !sound(table, 40)) { ret 4; }
+    i = 0;
+    for (i < 40) {
+        if (find(table, i * 4) != held[i] || test_stream(held[i]).number != i) { ret 5; }
+        i = i + 1;
+    }
+
+    # the lowest free record goes first, and one given back goes before it
+    if (take(table).record != at(table, 40)) { ret 6; }
+    unfile(table, held[7]);
+    give(table, held[7]);
+    if (take(table) != held[7] || find(table, 28) != nil) { ret 7; }
+    if (!test_close(?fixture))                            { ret 8; }
+    ret 0;
+}
+
+# ids come and go in every order, and none is lost or found too long
+test unfile__leaves_every_other_id_found {
+    var fixture: TestTable;
+    if (!test_open(?fixture, 32, 1 << 22) || !test_grow(?fixture)) { ret 1; }
+    val table: *Table = ?fixture.table;
+    var held:  [32]*Entry;
+    var i:     usize  = 0;
+    for (i < 32) {
+        held[i] = take(table);
+        file(table, held[i], i);
+        i = i + 1;
+    }
+
+    var next:  u64   = 32;
+    var round: usize = 0;
+    for (round < 4096) {
+        val chosen: usize = (round * 7 + round / 32) % 32;
+        val gone:   u64   = held[chosen].id;
+        unfile(table, held[chosen]);
+        unfile(table, held[chosen]);
+        if (find(table, gone) != nil || !sound(table, 31)) { ret 2; }
+        file(table, held[chosen], next);
+        if (find(table, next) != held[chosen]) { ret 3; }
+        next  = next + 1;
+        round = round + 1;
+    }
+    if (!sound(table, 32) || !test_close(?fixture)) { ret 4; }
+    ret 0;
+}
+
+test grow__a_refusal_changes_nothing {
+    var fixture: TestTable;
+    if (!test_open(?fixture, 4, 1 << 22) || !test_grow(?fixture)) { ret 1; }
+    val table: *Table = ?fixture.table;
+    val entry: *Entry = take(table);
+    file(table, entry, 9);
+    val used: usize = fixture.account.used[0];
+    fixture.account.budgets[0] = used;
+    if (test_grow(?fixture) || capacity(table) != 4 || fixture.account.used[0] != used
+        || find(table, 9) != entry || !sound(table, 1)) { ret 2; }
+    if (!test_close(?fixture)) { ret 3; }
+    ret 0;
+}
+
+# a budget of what `measure` answers is just enough to grow all the way
+test measure__is_the_most_a_table_holds {
+    var fixture: TestTable;
+    if (!test_open(?fixture, 4, 0)) { ret 1; }
+    var total: usize = 0;
+    if (!measure(?fixture.source, $size_of(TestStream), 4, 0, 40, 0, ?total)) { ret 2; }
+    fixture.account.budgets[0] = total;
+    for (capacity(?fixture.table) < 40) {
+        if (!test_grow(?fixture)) { ret 3; }
+    }
+    if (fixture.account.used[0] >= total) { ret 4; }
+    if (!test_close(?fixture))            { ret 5; }
+    ret 0;
+}
+
+test list__keeps_order_through_inserts_and_removals {
+    var streams: [4]TestStream;
+    var entry:   [4]*Entry;
+    var i:       usize = 0;
+    for (i < 4) {
+        entry[i] = test_prepare((?streams[i])::ptr);
+        i        = i + 1;
+    }
+    var list:  List = list_make(1);
+    var other: List = list_make(0);
+    if (list_pop(?list) != nil) { ret 1; }
+    list_push(?list, entry[0]);
+    list_push(?list, entry[2]);
+    list_push(?list, entry[0]);
+    list_insert(?list, entry[1], entry[0]);
+    list_insert(?list, entry[3], nil);
+    list_push(?other, entry[1]);
+
+    # 3 0 1 2
+    if (list.count != 4 || list.head != entry[3] || list.tail != entry[2]
+        || list_next(?list, entry[0]) != entry[1]
+        || list_prev(?list, entry[2]) != entry[1]) { ret 2; }
+
+    # from the middle, the head and the tail, and twice over
+    list_remove(?list, entry[1]);
+    list_remove(?list, entry[1]);
+    list_set(?list, entry[2], false);
+    if (list_pop(?list) != entry[3] || list.count != 1 || list.head != entry[0]
+        || list.tail != entry[0] || list_has(?list, entry[1])) { ret 3; }
+    if (!list_has(?other, entry[1]) || other.count != 1) { ret 4; }
+    if (list_pop(?list) != entry[0] || list.head != nil || list.tail != nil
+        || list.count != 0) { ret 5; }
+    ret 0;
+}

@@ -1,15 +1,16 @@
 # bounded http/3 connection and request-stream engine
 
 use http.core.body;
+use http.core.content;
 use http.core.exchange;
 use http.core.field;
 use http.core.head;
 use http.core.message;
 #[testing]
 use http.core.method;
-use http.core.records;
 use http.core.section;
 use http.core.status;
+use http.core.streams;
 use http.core.target;
 use http.h2.hpack;
 use http.h3.frame;
@@ -141,12 +142,11 @@ pub val TRANSPORT_CANCELLED: TransportStatus = 5;
 pub val TRANSPORT_CLOSED:    TransportStatus = 6;
 pub val TRANSPORT_ERROR:     TransportStatus = 7;
 
-pub val BIDIRECTIONAL:  u8    = 1;
-pub val UNIDIRECTIONAL: u8    = 2;
-pub val NO_SLOT:        usize = (-1)::usize;
-pub val NO_STREAM:      u64   = (-1)::u64;
-val     MAX_STREAM_ID:  u64   = 0x3fffffffffffffff;
-val     MAX_REQUEST_ID: u64   = 0x3ffffffffffffffc;
+pub val BIDIRECTIONAL:  u8  = 1;
+pub val UNIDIRECTIONAL: u8  = 2;
+pub val NO_STREAM:      u64 = (-1)::u64;
+val     MAX_STREAM_ID:  u64 = 0x3fffffffffffffff;
+val     MAX_REQUEST_ID: u64 = 0x3ffffffffffffffc;
 
 pub rec StreamHandle { source: u64; index: usize; generation: u64; id: u64; }
 
@@ -301,9 +301,6 @@ pub rec ByteQueue {
 # either holds anything
 pub rec TableMemory { chunks: [5]buffers.Chunk; held: bool; }
 
-# one open-addressed slot of the stream id index
-pub rec StreamIndexEntry { id: u64; slot: usize; }
-
 # source:  the buffer source, which must outlive the engine
 # account: the connection's open account on `source`, which must outlive the engine
 pub rec Storage {
@@ -378,16 +375,10 @@ pub rec Stream {
     outbound_informational:   usize;
     trailers_received:        bool;
     trailers_sent:            bool;
-    inbound_has_length:       bool;
-    inbound_declared_length:  u64;
-    inbound_body_bytes:       u64;
+    inbound:                  content.Content;
     inbound_body_chunks:      usize;
-    inbound_body_forbidden:   bool;
-    outbound_has_length:      bool;
-    outbound_declared_length: u64;
-    outbound_body_bytes:      u64;
+    outbound:                 content.Content;
     outbound_body_chunks:     usize;
-    outbound_body_forbidden:  bool;
     # its request is a HEAD, so the response may state a length and carries no body
     asks_head:           bool;
     qpack_blocked:       bool;
@@ -405,69 +396,41 @@ pub rec Stream {
     output_end_stream: bool;
     exchange:          *exchange.Exchange;
     reset_code:        u64;
-    slot:              usize;
-    next_free:         usize;
-    index_position:    usize;
-    ready_next:        usize;
-    queued:            bool;
     read_parked:       bool;
     write_parked:      bool;
     probe_pending:     bool;
-    blocked_listed:    bool;
-    blocked_required:  u64;
-    blocked_next:      usize;
-    blocked_prev:      usize;
-    exchange_listed:   bool;
-    exchange_next:     usize;
-    exchange_prev:     usize;
-    probe:             u8;
-    chunks:            [8]buffers.Chunk;
-    chunk_count:       usize;
-    memory_held:       bool;
-    owes_ack:          bool;
-    owes_cancel:       bool;
-    starved:           bool;
-    starved_next:      usize;
-    moved:             bool;
-    moved_prev:        usize;
-    moved_next:        usize;
+    # the insert count a blocked section waits for
+    blocked_required: u64;
+    probe:            u8;
+    chunks:           [8]buffers.Chunk;
+    chunk_count:      usize;
+    memory_held:      bool;
+    owes_ack:         bool;
+    owes_cancel:      bool;
+    entry:            streams.Entry;
+    links:            [LIST_COUNT]streams.Link;
 }
 
 pub rec Engine[T] {
-    role:                       Role;
-    state:                      State;
-    configured:                 Config;
-    peer:                       Settings;
-    transport:                  Transport[T];
-    scope:                      *cancel.Scope;
-    source:                     *buffers.Source;
-    account:                    *buffers.Account;
-    records:                    records.Records;
-    stream_capacity:            usize;
-    stream_index:               *StreamIndexEntry;
-    index_capacity:             usize;
-    index_chunk:                buffers.Chunk;
-    discard:                    [64]u8;
-    request_sets:               usize;
-    parked_stream:              StreamHandle;
-    accept_parked:              bool;
-    memory_refused:             bool;
-    starved_head:               usize;
-    moved_head:                 usize;
-    moved_tail:                 usize;
-    index_tombstones:           usize;
-    index_rebuilds:             usize;
-    free_head:                  usize;
-    ready_head:                 usize;
-    ready_tail:                 usize;
-    ready_count:                usize;
-    blocked_head:               usize;
-    exchange_head:              usize;
-    output_streams:             usize;
-    peer_decoder:               usize;
-    slot_visits:                usize;
-    releasing_head:             usize;
-    releasing_count:            usize;
+    role:           Role;
+    state:          State;
+    configured:     Config;
+    peer:           Settings;
+    transport:      Transport[T];
+    scope:          *cancel.Scope;
+    source:         *buffers.Source;
+    account:        *buffers.Account;
+    table:          streams.Table;
+    lists:          [LIST_COUNT]streams.List;
+    discard:        [64]u8;
+    request_sets:   usize;
+    parked_stream:  StreamHandle;
+    accept_parked:  bool;
+    memory_refused: bool;
+    output_streams: usize;
+    peer_decoder:   *Stream;
+    # how many streams were serviced, which tests hold against what had to be done
+    stream_visits:              usize;
     rejected:                   [REJECTED_STREAMS]StreamHandle;
     rejected_count:             usize;
     active_requests:            usize;
@@ -512,8 +475,16 @@ val HEADER_RESPONSE:      u8 = section.RESPONSE;
 val HEADER_INFORMATIONAL: u8 = section.INFORMATIONAL;
 val HEADER_TRAILERS:      u8 = section.TRAILERS;
 
-val INDEX_EMPTY:     usize = (-1)::usize;
-val INDEX_TOMBSTONE: usize = (-2)::usize;
+# the lists a stream can be on: with work to do, waiting for a table insert, bound to
+# an exchange, refused a buffer, named by `moved_stream` next, and closed but not yet
+# let go by the transport
+val LIST_READY:     usize = 0;
+val LIST_BLOCKED:   usize = 1;
+val LIST_EXCHANGE:  usize = 2;
+val LIST_STARVED:   usize = 3;
+val LIST_MOVED:     usize = 4;
+val LIST_RELEASING: usize = 5;
+val LIST_COUNT:     usize = 6;
 
 # the chunks of one request set, see `request_requests`
 pub val REQUEST_BUFFERS: usize = 7;
@@ -605,7 +576,7 @@ fun config_valid(configured: Config) bool {
         && configured.max_peer_unidirectional >= 3
         && configured.max_requests <= (-1)::usize / 4 - configured.max_peer_unidirectional
         && configured.initial_streams != 0
-        && max_streams(configured) <= records.limit(first_streams(configured))
+        && max_streams(configured) <= streams.limit(first_streams(configured))
         && configured.read_bytes != 0
         && configured.output_bytes > OUTPUT_PREFIX
         && configured.inbound_qpack.max_field_count <= (-1)::usize / $size_of(field.Field)
@@ -768,11 +739,11 @@ fun stream_event[T](engine: *Engine[T], kind: EventKind, stream: *Stream) Event 
     ret result;
 }
 
-# the slot, free link and ready-queue link survive, so callers unlink every
-# other list first
+# clears protocol state only. its entry belongs to the table and the lists
 fun reset_stream(stream: *Stream, memory_value: StreamMemory) {
     var classifier: frame.StreamParser;
     var parser:     frame.Parser;
+    var nothing:    content.Content;
     stream.transport_stream         = StreamHandle{source: 0, index: 0, generation: 0, id: 0};
     stream.generation               = 0;
     stream.state                    = STREAM_CLOSED;
@@ -799,17 +770,11 @@ fun reset_stream(stream: *Stream, memory_value: StreamMemory) {
     stream.outbound_informational   = 0;
     stream.trailers_received        = false;
     stream.trailers_sent            = false;
-    stream.inbound_has_length       = false;
-    stream.inbound_declared_length  = 0;
-    stream.inbound_body_bytes       = 0;
+    stream.inbound                  = nothing;
     stream.inbound_body_chunks      = 0;
-    stream.inbound_body_forbidden   = false;
     stream.asks_head                = false;
-    stream.outbound_has_length      = false;
-    stream.outbound_declared_length = 0;
-    stream.outbound_body_bytes      = 0;
+    stream.outbound                 = nothing;
     stream.outbound_body_chunks     = 0;
-    stream.outbound_body_forbidden  = false;
     stream.qpack_blocked            = false;
     stream.retry_pending            = false;
     stream.remote_end_reported      = false;
@@ -824,24 +789,12 @@ fun reset_stream(stream: *Stream, memory_value: StreamMemory) {
     stream.output_end_stream        = false;
     stream.exchange                 = nil;
     stream.reset_code               = H3_NO_ERROR;
-    stream.index_position           = NO_SLOT;
     stream.read_parked              = false;
     stream.write_parked             = false;
     stream.probe_pending            = false;
-    stream.blocked_listed           = false;
     stream.blocked_required         = 0;
-    stream.blocked_next             = NO_SLOT;
-    stream.blocked_prev             = NO_SLOT;
-    stream.exchange_listed          = false;
-    stream.exchange_next            = NO_SLOT;
-    stream.exchange_prev            = NO_SLOT;
     stream.owes_ack                 = false;
     stream.owes_cancel              = false;
-    stream.starved                  = false;
-    stream.starved_next             = NO_SLOT;
-    stream.moved                    = false;
-    stream.moved_prev               = NO_SLOT;
-    stream.moved_next               = NO_SLOT;
 }
 
 fun next_generation[T](engine: *Engine[T]) u64 {
@@ -864,236 +817,92 @@ fun request_id(id: u64) bool {
     ret (id & 3) == 0;
 }
 
-fun slot_stream[T](engine: *Engine[T], slot: usize) *Stream {
-    ret records.at(?engine.records, slot)::*Stream;
+fun stream_of(entry: *streams.Entry) *Stream {
+    ret entry.record::*Stream;
 }
 
-# fmix64, so sequential stream ids spread across the whole index
-fun index_hash(id: u64) u64 {
-    var x: u64 = id;
-    x = x ^ (x >> 33);
-    x = x * 0xff51afd7ed558ccd;
-    x = x ^ (x >> 33);
-    x = x * 0xc4ceb9fe1a85ec53;
-    ret x ^ (x >> 33);
+fun stream_at[T](engine: *Engine[T], index: usize) *Stream {
+    ret streams.at(?engine.table, index)::*Stream;
 }
 
-fun index_find[T](engine: *Engine[T], id: u64) usize {
-    val mask:     usize = engine.index_capacity - 1;
-    var position: usize = index_hash(id)::usize & mask;
-    var probes:   usize = 0;
-    for (probes < engine.index_capacity) {
-        val entry: StreamIndexEntry = engine.stream_index[position];
-        if (entry.slot == INDEX_EMPTY)                       { ret NO_SLOT; }
-        if (entry.slot != INDEX_TOMBSTONE && entry.id == id) { ret entry.slot; }
-        position = (position + 1) & mask;
-        probes   = probes + 1;
-    }
-    ret NO_SLOT;
+fun listed(stream: *Stream, kind: usize) bool {
+    ret stream.links[kind].listed;
 }
 
-# the caller has checked the id is absent
-fun index_insert[T](engine: *Engine[T], stream: *Stream) {
-    val mask:      usize = engine.index_capacity - 1;
-    var position:  usize = index_hash(stream.transport_stream.id)::usize & mask;
-    var tombstone: usize = NO_SLOT;
-    var probes:    usize = 0;
-    for (probes < engine.index_capacity
-        && engine.stream_index[position].slot != INDEX_EMPTY) {
-        if (tombstone == NO_SLOT
-            && engine.stream_index[position].slot == INDEX_TOMBSTONE) { tombstone = position; }
-        position = (position + 1) & mask;
-        probes   = probes + 1;
-    }
-    if (tombstone != NO_SLOT) {
-        position                = tombstone;
-        engine.index_tombstones = engine.index_tombstones - 1;
-    }
-    engine.stream_index[position] = StreamIndexEntry{id: stream.transport_stream.id,
-        slot: stream.slot};
-    stream.index_position = position;
+fun list_push[T](engine: *Engine[T], kind: usize, stream: *Stream) {
+    streams.list_push(?engine.lists[kind], ?stream.entry);
 }
 
-fun index_rebuild[T](engine: *Engine[T]) {
-    var i: usize = 0;
-    for (i < engine.index_capacity) {
-        engine.stream_index[i] = StreamIndexEntry{id: 0, slot: INDEX_EMPTY};
-        i                      = i + 1;
-    }
-    engine.index_tombstones = 0;
-    engine.index_rebuilds   = engine.index_rebuilds + 1;
-    i                       = 0;
-    for (i < engine.stream_capacity) {
-        val stream: *Stream = slot_stream[T](engine, i);
-        if (stream.index_position != NO_SLOT) { index_insert[T](engine, stream); }
-        i = i + 1;
-    }
+fun list_remove[T](engine: *Engine[T], kind: usize, stream: *Stream) {
+    streams.list_remove(?engine.lists[kind], ?stream.entry);
 }
 
-# a rebuild follows at least a quarter capacity of removals, so removal stays
-# amortized constant
-fun index_remove[T](engine: *Engine[T], stream: *Stream) {
-    if (stream.index_position == NO_SLOT) { ret; }
-    engine.stream_index[stream.index_position].slot = INDEX_TOMBSTONE;
-    stream.index_position                           = NO_SLOT;
-    engine.index_tombstones                         = engine.index_tombstones + 1;
-    if (engine.index_tombstones > engine.index_capacity / 4) { index_rebuild[T](engine); }
+# takes the first stream off a list, or answers nil
+fun list_pop[T](engine: *Engine[T], kind: usize) *Stream {
+    val entry: *streams.Entry = streams.list_pop(?engine.lists[kind]);
+    if (entry == nil) { ret nil; }
+    ret stream_of(entry);
 }
 
 pub fun stream_for[T](engine: *Engine[T], id: u64) *Stream {
     if (engine == nil || !engine.initialized || id > MAX_STREAM_ID) { ret nil; }
-    val slot: usize = index_find[T](engine, id);
-    if (slot == NO_SLOT) { ret nil; }
-    ret slot_stream[T](engine, slot);
-}
-
-fun ready_push[T](engine: *Engine[T], stream: *Stream) {
-    if (stream.queued) { ret; }
-    stream.queued     = true;
-    stream.ready_next = NO_SLOT;
-    if (engine.ready_tail == NO_SLOT) { engine.ready_head = stream.slot; }
-    or                                { slot_stream[T](engine, engine.ready_tail).ready_next = stream.slot; }
-    engine.ready_tail  = stream.slot;
-    engine.ready_count = engine.ready_count + 1;
-}
-
-fun ready_pop[T](engine: *Engine[T]) *Stream {
-    if (engine.ready_head == NO_SLOT) { ret nil; }
-    val stream: *Stream = slot_stream[T](engine, engine.ready_head);
-    engine.ready_head = stream.ready_next;
-    if (engine.ready_head == NO_SLOT) { engine.ready_tail = NO_SLOT; }
-    engine.ready_count = engine.ready_count - 1;
-    stream.queued      = false;
-    stream.ready_next  = NO_SLOT;
-    ret stream;
+    val entry: *streams.Entry = streams.find(?engine.table, id);
+    if (entry == nil) { ret nil; }
+    ret stream_of(entry);
 }
 
 fun wake_stream[T](engine: *Engine[T], stream: *Stream) {
-    if (stream_has_work[T](engine, stream)) { ready_push[T](engine, stream); }
+    if (stream_has_work[T](engine, stream)) { list_push[T](engine, LIST_READY, stream); }
 }
 
-fun blocked_unlink[T](engine: *Engine[T], stream: *Stream) {
-    if (!stream.blocked_listed)         { ret; }
-    if (stream.blocked_prev == NO_SLOT) { engine.blocked_head = stream.blocked_next; }
-    or                                  { slot_stream[T](engine, stream.blocked_prev).blocked_next = stream.blocked_next; }
-    if (stream.blocked_next != NO_SLOT) {
-        slot_stream[T](engine, stream.blocked_next).blocked_prev = stream.blocked_prev;
-    }
-    stream.blocked_listed = false;
-    stream.blocked_next   = NO_SLOT;
-    stream.blocked_prev   = NO_SLOT;
-}
-
-# ordered by required insert count, so an insert wakes exactly a prefix
-fun blocked_link[T](engine: *Engine[T], stream: *Stream, required: u64) {
-    if (stream.blocked_listed) { ret; }
-    var previous: usize = NO_SLOT;
-    var next:     usize = engine.blocked_head;
-    for (next != NO_SLOT && slot_stream[T](engine, next).blocked_required <= required) {
-        previous = next;
-        next     = slot_stream[T](engine, next).blocked_next;
-    }
-    stream.blocked_required = required;
-    stream.blocked_prev     = previous;
-    stream.blocked_next     = next;
-    stream.blocked_listed   = true;
-    if (previous == NO_SLOT) { engine.blocked_head = stream.slot; }
-    or                       { slot_stream[T](engine, previous).blocked_next = stream.slot; }
-    if (next != NO_SLOT)     { slot_stream[T](engine, next).blocked_prev = stream.slot; }
-}
-
+# the blocked streams are ordered by the insert count they need, so an insert wakes
+# exactly the first of them
 fun set_blocked[T](engine: *Engine[T], stream: *Stream) {
     stream.qpack_blocked = true;
-    blocked_link[T](engine, stream, stream.request.decoder.required_insert_count);
+    if (listed(stream, LIST_BLOCKED)) { ret; }
+    val list:     *streams.List  = ?engine.lists[LIST_BLOCKED];
+    val required: u64            = stream.request.decoder.required_insert_count;
+    var after:    *streams.Entry = list.tail;
+    for (after != nil && stream_of(after).blocked_required > required) {
+        after = streams.list_prev(list, after);
+    }
+    stream.blocked_required = required;
+    streams.list_insert(list, ?stream.entry, after);
 }
 
 fun clear_blocked[T](engine: *Engine[T], stream: *Stream) {
     stream.qpack_blocked = false;
     stream.probe_pending = false;
-    blocked_unlink[T](engine, stream);
+    list_remove[T](engine, LIST_BLOCKED, stream);
 }
 
 fun wake_unblocked[T](engine: *Engine[T]) {
-    for (engine.blocked_head != NO_SLOT) {
-        val stream: *Stream = slot_stream[T](engine, engine.blocked_head);
+    for (engine.lists[LIST_BLOCKED].head != nil) {
+        val stream: *Stream = stream_of(engine.lists[LIST_BLOCKED].head);
         if (stream.blocked_required > engine.inbound_table.insert_count) { brk; }
-        blocked_unlink[T](engine, stream);
-        ready_push[T](engine, stream);
+        list_remove[T](engine, LIST_BLOCKED, stream);
+        list_push[T](engine, LIST_READY, stream);
     }
-}
-
-fun exchange_link[T](engine: *Engine[T], stream: *Stream) {
-    if (stream.exchange_listed) { ret; }
-    stream.exchange_prev   = NO_SLOT;
-    stream.exchange_next   = engine.exchange_head;
-    stream.exchange_listed = true;
-    if (engine.exchange_head != NO_SLOT) {
-        slot_stream[T](engine, engine.exchange_head).exchange_prev = stream.slot;
-    }
-    engine.exchange_head = stream.slot;
-}
-
-fun exchange_unlink[T](engine: *Engine[T], stream: *Stream) {
-    if (!stream.exchange_listed)         { ret; }
-    if (stream.exchange_prev == NO_SLOT) { engine.exchange_head = stream.exchange_next; }
-    or                                   { slot_stream[T](engine, stream.exchange_prev).exchange_next = stream.exchange_next; }
-    if (stream.exchange_next != NO_SLOT) {
-        slot_stream[T](engine, stream.exchange_next).exchange_prev = stream.exchange_prev;
-    }
-    stream.exchange_listed = false;
-    stream.exchange_next   = NO_SLOT;
-    stream.exchange_prev   = NO_SLOT;
 }
 
 # a stream the source refused a buffer waits here, and every `process` call
 # tries it again
 fun starve[T](engine: *Engine[T], stream: *Stream) {
-    if (stream.starved) { ret; }
-    stream.starved      = true;
-    stream.starved_next = engine.starved_head;
-    engine.starved_head = stream.slot;
-}
-
-fun starved_unlink[T](engine: *Engine[T], stream: *Stream) {
-    if (!stream.starved) { ret; }
-    var link: *usize = ?engine.starved_head;
-    for (@link != stream.slot) { link = ?slot_stream[T](engine, @link).starved_next; }
-    @link               = stream.starved_next;
-    stream.starved      = false;
-    stream.starved_next = NO_SLOT;
+    list_push[T](engine, LIST_STARVED, stream);
 }
 
 fun retry_starved[T](engine: *Engine[T]) {
     engine.memory_refused = false;
-    for (engine.starved_head != NO_SLOT) {
-        val stream: *Stream = slot_stream[T](engine, engine.starved_head);
-        engine.starved_head = stream.starved_next;
-        stream.starved      = false;
-        stream.starved_next = NO_SLOT;
+    var stream: *Stream = list_pop[T](engine, LIST_STARVED);
+    for (stream != nil) {
         wake_stream[T](engine, stream);
+        stream = list_pop[T](engine, LIST_STARVED);
     }
 }
 
 # a request stream the host can act on again with no event to say so
 fun note_moved[T](engine: *Engine[T], stream: *Stream) {
-    if (stream.moved || !stream.live || stream.kind != STREAM_REQUEST) { ret; }
-    stream.moved      = true;
-    stream.moved_prev = engine.moved_tail;
-    stream.moved_next = NO_SLOT;
-    if (engine.moved_tail == NO_SLOT) { engine.moved_head = stream.slot; }
-    or                                { slot_stream[T](engine, engine.moved_tail).moved_next = stream.slot; }
-    engine.moved_tail = stream.slot;
-}
-
-fun moved_unlink[T](engine: *Engine[T], stream: *Stream) {
-    if (!stream.moved)                { ret; }
-    if (stream.moved_prev == NO_SLOT) { engine.moved_head = stream.moved_next; }
-    or                                { slot_stream[T](engine, stream.moved_prev).moved_next = stream.moved_next; }
-    if (stream.moved_next == NO_SLOT) { engine.moved_tail = stream.moved_prev; }
-    or                                { slot_stream[T](engine, stream.moved_next).moved_prev = stream.moved_prev; }
-    stream.moved      = false;
-    stream.moved_prev = NO_SLOT;
-    stream.moved_next = NO_SLOT;
+    if (stream.live && stream.kind == STREAM_REQUEST) { list_push[T](engine, LIST_MOVED, stream); }
 }
 
 # the next request stream whose offered output reached the transport, so it can
@@ -1104,16 +913,14 @@ fun moved_unlink[T](engine: *Engine[T], stream: *Stream) {
 # blocked, the transport has nothing to wake it with. each is named once, and
 # never after it is released
 pub fun moved_stream[T](engine: *Engine[T]) u64 {
-    if (engine == nil || !engine.initialized || engine.moved_head == NO_SLOT) { ret NO_STREAM; }
-    val stream: *Stream = slot_stream[T](engine, engine.moved_head);
-    moved_unlink[T](engine, stream);
-    ret stream.transport_stream.id;
+    if (!has_moved[T](engine)) { ret NO_STREAM; }
+    ret list_pop[T](engine, LIST_MOVED).transport_stream.id;
 }
 
 # whether `moved_stream` has a stream to name, so a host that waits now leaves
 # work behind
 pub fun has_moved[T](engine: *Engine[T]) bool {
-    ret engine != nil && engine.initialized && engine.moved_head != NO_SLOT;
+    ret engine != nil && engine.initialized && engine.lists[LIST_MOVED].head != nil;
 }
 
 fun output_pending(stream: *Stream) bool {
@@ -1166,82 +973,32 @@ fun borrow[T](engine: *Engine[T], requests: *buffers.Request, count: usize,
     ret false;
 }
 
-fun index_bytes(capacity: usize) usize {
-    ret capacity * $size_of(StreamIndexEntry);
-}
-
-# the index holds every slot at most half full
-fun index_size(slots: usize) usize {
-    var size: usize = 8;
-    for (size < 2 * slots) { size = size * 2; }
-    ret size;
-}
-
-# a record fresh from a chunk, unbound and on no list
-fun prepare_slot[T](engine: *Engine[T], slot: usize) {
-    val stream: *Stream = slot_stream[T](engine, slot);
+# a stream record that is on no list and holds nothing
+fun prepare_record(record: ptr) *streams.Entry {
+    val stream: *Stream = record::*Stream;
     reset_stream(stream, unbound_memory());
-    stream.slot        = slot;
-    stream.next_free   = NO_SLOT;
-    stream.ready_next  = NO_SLOT;
-    stream.queued      = false;
     stream.probe       = 0;
     stream.chunk_count = 0;
     stream.memory_held = false;
+    streams.entry_init(?stream.entry, record, ?stream.links[0], LIST_COUNT);
+    ret ?stream.entry;
 }
 
-# the new records go on the free list lowest slot first
-fun attach_records[T](engine: *Engine[T], records_chunk: buffers.Chunk) {
-    val previous: usize = engine.stream_capacity;
-    records.attach(?engine.records, records_chunk);
-    engine.stream_capacity = engine.records.capacity;
-    var slot: usize = engine.stream_capacity;
-    for (slot > previous) {
-        slot = slot - 1;
-        prepare_slot[T](engine, slot);
-        slot_stream[T](engine, slot).next_free = engine.free_head;
-        engine.free_head                       = slot;
-    }
-}
-
-# one more record chunk and an index sized for it, all or nothing. the table
-# never shrinks while the connection lives and stops growing at max_streams
+# more stream records, up to max_streams
 fun grow_streams[T](engine: *Engine[T], register: bool) bool {
-    if (engine.stream_capacity >= max_streams(engine.configured)) { ret false; }
-    val lane:    u8              = engine.configured.connection_lane;
-    val request: buffers.Request = records.next_request(?engine.records, lane);
-    if (request.bytes == 0) { ret false; }
-    val size: usize = index_size(engine.stream_capacity
-        + request.bytes / engine.records.element_size);
-    var requests: [2]buffers.Request = [2]buffers.Request{
-        request, buffer_request(index_bytes(size), 0, lane),
-    };
-    var chunks: [2]buffers.Chunk;
-    val got:    buffers.Acquired = buffers.source_acquire_n(engine.source, engine.account,
-        ?requests[0], 2, ?chunks[0], register);
-    if (!granted(got)) { ret false; }
-    attach_records[T](engine, chunks[0]);
-    val old: buffers.Chunk = engine.index_chunk;
-    engine.index_chunk    = chunks[1];
-    engine.stream_index   = chunks[1].data::*StreamIndexEntry;
-    engine.index_capacity = size;
-    index_rebuild[T](engine);
-    release_chunk[T](engine, old);
-    ret true;
+    ret streams.capacity(?engine.table) < max_streams(engine.configured)
+        && granted(streams.grow(?engine.table, engine.source, engine.account,
+        engine.configured.connection_lane, register));
 }
 
-fun take_slot[T](engine: *Engine[T], register: bool) usize {
-    if (engine.free_head == NO_SLOT && !grow_streams[T](engine, register)) { ret NO_SLOT; }
-    val slot:   usize   = engine.free_head;
-    val stream: *Stream = slot_stream[T](engine, slot);
-    engine.free_head = stream.next_free;
-    stream.next_free = NO_SLOT;
-    ret slot;
+# a record nobody uses
+fun take_stream[T](engine: *Engine[T]) *Stream {
+    if (engine.table.free == nil && !grow_streams[T](engine, false)) { ret nil; }
+    ret stream_of(streams.take(?engine.table));
 }
 
-fun give_slot[T](engine: *Engine[T], stream: *Stream) {
-    stream.next_free = engine.free_head;
-    engine.free_head = stream.slot;
+fun give_stream[T](engine: *Engine[T], stream: *Stream) {
+    streams.give(?engine.table, ?stream.entry);
 }
 
 # the requests one request set is acquired with, REQUEST_BUFFERS of them into
@@ -1319,30 +1076,6 @@ fun measured(source: *buffers.Source, requests: *buffers.Request, count: usize,
     ret true;
 }
 
-# the records and index of a table grown to its cap, whose last step holds the
-# old index beside the new one
-fun records_measured(source: *buffers.Source, configured: Config, total: *usize) bool {
-    var shape: records.Records;
-    if (!records.make(?shape, $size_of(Stream), first_streams(configured))) { ret false; }
-    var none: buffers.Chunk;
-    for (shape.capacity < max_streams(configured)) {
-        val old:  usize           = shape.capacity;
-        var next: buffers.Request = records.next_request(?shape, configured.connection_lane);
-        records.attach(?shape, none);
-        var index: [2]buffers.Request;
-        index[0] = buffer_request(index_bytes(index_size(shape.capacity)), 0,
-            configured.connection_lane);
-        index[1] = buffer_request(index_bytes(index_size(old)), 0, configured.connection_lane);
-        if (!measured(source, ?next, 1, total)) { ret false; }
-        if (shape.capacity >= max_streams(configured)) {
-            var count: usize = 2;
-            if (old == 0) { count = 1; }
-            ret measured(source, ?index[0], count, total);
-        }
-    }
-    ret false;
-}
-
 # the most bytes `source` charges a connection on `connection_lane` at once:
 # every stream record, both dynamic tables, the queues and the peer's critical
 # streams, each at its peak. a lane with this budget only ever waits for the
@@ -1352,7 +1085,8 @@ pub fun connection_footprint(source: *buffers.Source, configured: Config) usize 
     val lane:     u8    = configured.connection_lane;
     var total:    usize = 0;
     var requests: [TABLE_BUFFERS]buffers.Request;
-    if (!records_measured(source, configured, ?total)) { ret 0; }
+    if (!streams.measure(source, $size_of(Stream), first_streams(configured), 0,
+        max_streams(configured), configured.connection_lane, ?total)) { ret 0; }
     if (configured.inbound_qpack.max_table_capacity != 0) {
         table_requests(configured.inbound_qpack, lane, ?requests[0]);
         if (!measured(source, ?requests[0], TABLE_BUFFERS, ?total)) { ret 0; }
@@ -1671,13 +1405,12 @@ fun settle_tables[T](engine: *Engine[T]) {
 fun prepare_stream[T](engine: *Engine[T], kind: StreamKind) *Stream {
     if (engine.next_generation == 0 || (kind == STREAM_REQUEST
         && engine.request_sets >= engine.configured.max_requests)) { ret nil; }
-    val slot: usize = take_slot[T](engine, false);
-    if (slot == NO_SLOT) { ret nil; }
-    val stream: *Stream = slot_stream[T](engine, slot);
+    val stream: *Stream = take_stream[T](engine);
+    if (stream == nil) { ret nil; }
     reset_stream(stream, probe_memory(stream));
     if (kind == STREAM_REQUEST && !acquire_request_memory[T](engine, stream)) {
         reset_stream(stream, unbound_memory());
-        give_slot[T](engine, stream);
+        give_stream[T](engine, stream);
         ret nil;
     }
     ret stream;
@@ -1686,7 +1419,7 @@ fun prepare_stream[T](engine: *Engine[T], kind: StreamKind) *Stream {
 fun unprepare_stream[T](engine: *Engine[T], stream: *Stream) {
     release_stream_memory[T](engine, stream);
     reset_stream(stream, unbound_memory());
-    give_slot[T](engine, stream);
+    give_stream[T](engine, stream);
 }
 
 fun start_stream[T](engine: *Engine[T], stream: *Stream, value: StreamHandle,
@@ -1701,14 +1434,14 @@ fun start_stream[T](engine: *Engine[T], stream: *Stream, value: StreamHandle,
     if (!local && unidirectional(value.id)) {
         engine.active_peer_unidirectional = engine.active_peer_unidirectional + 1;
     }
-    index_insert[T](engine, stream);
-    ready_push[T](engine, stream);
+    streams.file(?engine.table, ?stream.entry, value.id);
+    list_push[T](engine, LIST_READY, stream);
     ret stream;
 }
 
 fun stream_admissible[T](engine: *Engine[T], value: StreamHandle) bool {
     ret engine.next_generation != 0 && value.generation != 0
-        && value.id <= MAX_STREAM_ID && index_find[T](engine, value.id) == NO_SLOT;
+        && value.id <= MAX_STREAM_ID && streams.find(?engine.table, value.id) == nil;
 }
 
 fun allocate_stream[T](engine: *Engine[T], value: StreamHandle,
@@ -1720,14 +1453,14 @@ fun allocate_stream[T](engine: *Engine[T], value: StreamHandle,
 }
 
 # takes a stream out of every list and gives its buffers back, but not its
-# record. a still-queued slot stays queued and is skipped when popped, or
-# serviced as its successor if reused first
+# record
 fun clear_stream[T](engine: *Engine[T], stream: *Stream) {
-    index_remove[T](engine, stream);
-    blocked_unlink[T](engine, stream);
-    exchange_unlink[T](engine, stream);
-    starved_unlink[T](engine, stream);
-    moved_unlink[T](engine, stream);
+    streams.unfile(?engine.table, ?stream.entry);
+    var kind: usize = 0;
+    for (kind < LIST_COUNT) {
+        list_remove[T](engine, kind, stream);
+        kind = kind + 1;
+    }
     if (output_pending(stream) && engine.output_streams != 0) {
         engine.output_streams = engine.output_streams - 1;
     }
@@ -1838,35 +1571,23 @@ pub fun init[T](engine: *Engine[T], role: Role, transport: Transport[T],
         || !qpack.table_open(?engine.outbound_table, configured.outbound_qpack.max_table_capacity)
         || !qpack.sections_open(?engine.inbound_sections, ?engine.inbound_table,
         configured.inbound_qpack)
-        || !records.make(?engine.records, $size_of(Stream), first_streams(configured))) {
+        || !streams.make(?engine.table, $size_of(Stream), first_streams(configured), 0,
+        prepare_record)) {
         ret false;
     }
     # the first record chunk and its index are taken here, and a refusal fails init
-    val lane:     u8                 = configured.connection_lane;
-    val first:    buffers.Request    = records.next_request(?engine.records, lane);
-    val size:     usize              = index_size(first.bytes / engine.records.element_size);
-    var requests: [2]buffers.Request = [2]buffers.Request{
-        first, buffer_request(index_bytes(size), 0, lane),
-    };
-    var chunks: [2]buffers.Chunk;
-    if (!granted(buffers.source_acquire_n(storage.source, storage.account,
-        ?requests[0], 2, ?chunks[0], false))) { ret false; }
-    engine.source          = storage.source;
-    engine.account         = storage.account;
-    engine.stream_capacity = 0;
-    engine.free_head       = NO_SLOT;
-    attach_records[T](engine, chunks[0]);
-    engine.index_chunk    = chunks[1];
-    engine.stream_index   = chunks[1].data::*StreamIndexEntry;
-    engine.index_capacity = size;
-    engine.index_rebuilds = 0;
-    index_rebuild[T](engine);
+    if (!granted(streams.grow(?engine.table, storage.source, storage.account,
+        configured.connection_lane, false))) { ret false; }
+    var kind: usize = 0;
+    for (kind < LIST_COUNT) {
+        engine.lists[kind] = streams.list_make(kind);
+        kind               = kind + 1;
+    }
+    engine.source         = storage.source;
+    engine.account        = storage.account;
     engine.request_sets   = 0;
     engine.accept_parked  = false;
     engine.memory_refused = false;
-    engine.starved_head   = NO_SLOT;
-    engine.moved_head     = NO_SLOT;
-    engine.moved_tail     = NO_SLOT;
     engine.role           = role;
     engine.state          = STARTING;
     engine.configured     = configured;
@@ -1875,18 +1596,9 @@ pub fun init[T](engine: *Engine[T], role: Role, transport: Transport[T],
         enable_connect_protocol: false, h3_datagram: false};
     engine.transport                  = transport;
     engine.scope                      = scope;
-    engine.index_tombstones           = 0;
-    engine.index_rebuilds             = 0;
-    engine.ready_head                 = NO_SLOT;
-    engine.ready_tail                 = NO_SLOT;
-    engine.ready_count                = 0;
-    engine.blocked_head               = NO_SLOT;
-    engine.exchange_head              = NO_SLOT;
     engine.output_streams             = 0;
-    engine.peer_decoder               = NO_SLOT;
-    engine.slot_visits                = 0;
-    engine.releasing_head             = NO_SLOT;
-    engine.releasing_count            = 0;
+    engine.peer_decoder               = nil;
+    engine.stream_visits              = 0;
     engine.rejected_count             = 0;
     engine.active_requests            = 0;
     engine.active_peer_unidirectional = 0;
@@ -1940,7 +1652,7 @@ pub fun bind_exchange[T](engine: *Engine[T], id: u64,
         || bound.request.metadata.request_index != id
         || bound.scope == nil || !scope_active(bound.scope)) { ret false; }
     stream.exchange = bound;
-    exchange_link[T](engine, stream);
+    list_push[T](engine, LIST_EXCHANGE, stream);
     ret true;
 }
 
@@ -2071,8 +1783,8 @@ fun connection_closure[T](engine: *Engine[T], error: Error, code: u64) exchange.
 fun cancel_all_streams[T](engine: *Engine[T], error: Error, code: u64) {
     val why: exchange.Closure = connection_closure[T](engine, error, code);
     var i:   usize            = 0;
-    for (i < engine.stream_capacity) {
-        val stream: *Stream = slot_stream[T](engine, i);
+    for (i < streams.capacity(?engine.table)) {
+        val stream: *Stream = stream_at[T](engine, i);
         if (stream.live && !stream_terminal(stream)) {
             if (stream.exchange != nil) { exchange.close_exchange(stream.exchange, why); }
             if (stream_readable(stream)) {
@@ -2207,13 +1919,11 @@ fun release_handle[T](engine: *Engine[T], stream: *Stream,
     val released: TransportOperation = engine.transport.release(
         engine.transport.context, value);
     if (released.status != TRANSPORT_BLOCKED) {
-        give_slot[T](engine, stream);
+        give_stream[T](engine, stream);
         ret released;
     }
     stream.transport_stream = value;
-    stream.next_free        = engine.releasing_head;
-    engine.releasing_head   = stream.slot;
-    engine.releasing_count  = engine.releasing_count + 1;
+    list_push[T](engine, LIST_RELEASING, stream);
     ret answer(TRANSPORT_OK, 0);
 }
 
@@ -2228,18 +1938,18 @@ fun end_stream[T](engine: *Engine[T], stream: *Stream) TransportOperation {
 }
 
 fun settle_releases[T](engine: *Engine[T]) Event {
-    var link: *usize = ?engine.releasing_head;
-    for (@link != NO_SLOT) {
-        val stream:   *Stream            = slot_stream[T](engine, @link);
+    val list:  *streams.List  = ?engine.lists[LIST_RELEASING];
+    var entry: *streams.Entry = list.head;
+    for (entry != nil) {
+        val stream: *Stream = stream_of(entry);
+        entry = streams.list_next(list, entry);
         val released: TransportOperation = engine.transport.release(
             engine.transport.context, stream.transport_stream);
-        if (released.status == TRANSPORT_BLOCKED) { link = ?stream.next_free; }
-        or (released.status != TRANSPORT_OK)      { ret transport_failure[T](engine, released); }
-        or {
-            @link                  = stream.next_free;
-            engine.releasing_count = engine.releasing_count - 1;
-            give_slot[T](engine, stream);
+        if (released.status == TRANSPORT_OK) {
+            list_remove[T](engine, LIST_RELEASING, stream);
+            give_stream[T](engine, stream);
         }
+        or (released.status != TRANSPORT_BLOCKED) { ret transport_failure[T](engine, released); }
     }
     var i: usize = 0;
     for (i < engine.rejected_count) {
@@ -2393,8 +2103,8 @@ fun apply_peer_settings[T](engine: *Engine[T], stream: *Stream) Event {
     engine.peer_settings_received = true;
     if (engine.local_settings_sent) { engine.state = OPEN; }
     # decoder instructions that arrived before SETTINGS can now be applied
-    if (engine.peer_decoder != NO_SLOT) {
-        wake_stream[T](engine, slot_stream[T](engine, engine.peer_decoder));
+    if (engine.peer_decoder != nil) {
+        wake_stream[T](engine, engine.peer_decoder);
     }
     ret base_event[T](engine, EVENT_SETTINGS);
 }
@@ -2539,8 +2249,8 @@ fun place_unidirectional[T](engine: *Engine[T], value: StreamHandle) Event {
         >= engine.configured.max_peer_unidirectional) {
         ret fail_connection[T](engine, ERROR_LIMIT, H3_EXCESSIVE_LOAD);
     }
-    if (engine.free_head == NO_SLOT && !grow_streams[T](engine, true)) {
-        engine.memory_refused = engine.stream_capacity < max_streams(engine.configured);
+    if (engine.table.free == nil && !grow_streams[T](engine, true)) {
+        engine.memory_refused = streams.capacity(?engine.table) < max_streams(engine.configured);
         ret park_peer[T](engine, value);
     }
     val incoming: *Stream = allocate_stream[T](engine, value, false, STREAM_UNKNOWN);
@@ -2602,7 +2312,7 @@ fun accept_peer[T](engine: *Engine[T]) Event {
 fun abandon_open[T](engine: *Engine[T], stream: *Stream, value: StreamHandle) u64 {
     val cancelled: TransportOperation = cancel_handle[T](engine, value, H3_REQUEST_CANCELLED);
     if (cancelled.status != TRANSPORT_OK) {
-        give_slot[T](engine, stream);
+        give_stream[T](engine, stream);
         transport_failure[T](engine, cancelled);
         ret NO_STREAM;
     }
@@ -2684,7 +2394,7 @@ fun classify_stream[T](engine: *Engine[T], stream: *Stream) Event {
     or (parsed.stream_type == frame.STREAM_QPACK_ENCODER) { stream.kind = STREAM_QPACK_ENCODER; }
     or (parsed.stream_type == frame.STREAM_QPACK_DECODER) {
         stream.kind         = STREAM_QPACK_DECODER;
-        engine.peer_decoder = stream.slot;
+        engine.peer_decoder = stream;
     }
     or {
         stream.kind   = STREAM_IGNORED;
@@ -2838,8 +2548,7 @@ fun finish_headers[T](engine: *Engine[T], stream: *Stream,
         stream.inbound_informational = stream.inbound_informational + 1;
     }
     or (kind == HEADER_TRAILERS) {
-        if (stream.trailers_received || (stream.inbound_has_length
-            && stream.inbound_body_bytes != stream.inbound_declared_length)) {
+        if (stream.trailers_received || !content.whole(?stream.inbound)) {
             ret stream_failure[T](engine, stream, H3_MESSAGE_ERROR);
         }
         stream.trailers_received = true;
@@ -2848,11 +2557,8 @@ fun finish_headers[T](engine: *Engine[T], stream: *Stream,
         if (kind == HEADER_REQUEST) { stream.asks_head = section.asks_head(?block); }
         stream.initial_headers_received = true;
         stream.final_headers_received   = true;
-        stream.inbound_has_length       = block.has_content_length;
-        stream.inbound_declared_length  = block.content_length;
-        stream.inbound_body_forbidden   = kind == HEADER_RESPONSE
-            && (block.status == status.NO_CONTENT || block.status == status.NOT_MODIFIED
-            || stream.asks_head);
+        stream.inbound                  = content.following(?stream.inbound, kind, ?block,
+            stream.asks_head);
     }
     ret hold_headers[T](engine, stream, event_kind, block);
 }
@@ -2922,8 +2628,8 @@ fun handle_goaway[T](engine: *Engine[T], value: u64) Event {
     if (engine.state == OPEN || engine.state == STARTING) { engine.state = DRAINING; }
     if (engine.role == CLIENT) {
         var i: usize = 0;
-        for (i < engine.stream_capacity) {
-            val stream: *Stream = slot_stream[T](engine, i);
+        for (i < streams.capacity(?engine.table)) {
+            val stream: *Stream = stream_at[T](engine, i);
             if (stream.live && stream.kind == STREAM_REQUEST && stream.local
                 && stream.transport_stream.id >= value && !stream_terminal(stream)) {
                 val send: TransportOperation = engine.transport.cancel_send(
@@ -2941,7 +2647,7 @@ fun handle_goaway[T](engine: *Engine[T], value: u64) Event {
                 mark_closed[T](engine, stream);
                 stream.retry_pending = true;
                 stream.reset_code    = H3_REQUEST_REJECTED;
-                ready_push[T](engine, stream);
+                list_push[T](engine, LIST_READY, stream);
             }
             i = i + 1;
         }
@@ -3071,17 +2777,8 @@ fun process_request_frame[T](engine: *Engine[T], stream: *Stream) Event {
         }
         if (parsed.header.typ == frame.FRAME_DATA) {
             if (!stream.final_headers_received || stream.trailers_received
-                || (stream.inbound_body_forbidden && parsed.data_length != 0)
-                || stream.inbound_body_bytes > (-1)::u64 - parsed.data_length::u64
-                || !inbound_length_within[T](engine,
-                stream.inbound_body_bytes + parsed.data_length::u64)) {
-                frame.release(?stream.parser);
-                ret stream_failure[T](engine, stream, H3_MESSAGE_ERROR);
-            }
-            stream.inbound_body_bytes = stream.inbound_body_bytes
-                + parsed.data_length::u64;
-            if (stream.inbound_has_length
-                && stream.inbound_body_bytes > stream.inbound_declared_length) {
+                || !content.take(?stream.inbound, parsed.data_length::u64, false)
+                || !inbound_length_within[T](engine, stream.inbound.counted)) {
                 frame.release(?stream.parser);
                 ret stream_failure[T](engine, stream, H3_MESSAGE_ERROR);
             }
@@ -3240,12 +2937,13 @@ fun send_section[T](engine: *Engine[T], id: u64, outbound: *section.Outbound,
     if (kind == 0 || !section.validate_outbound(outbound, kind,
         engine.peer.enable_connect_protocol, maximum, ?block)
         || (kind == HEADER_INFORMATIONAL && end_stream)
-        || (kind == HEADER_TRAILERS && !end_stream)
-        || (end_stream && block.has_content_length && block.content_length != 0
-        && !(kind == HEADER_RESPONSE && stream.asks_head)
-        && !(kind == HEADER_RESPONSE && block.status == status.NOT_MODIFIED))
-        || (kind == HEADER_TRAILERS && stream.outbound_has_length
-        && stream.outbound_body_bytes != stream.outbound_declared_length)) {
+        || (kind == HEADER_TRAILERS && !end_stream)) {
+        ret Offer{status: OFFER_ERROR, consumed: 0, produced: 0,
+            stream_id: id, error: ERROR_PROTOCOL};
+    }
+    var follows: content.Content = content.following(?stream.outbound, kind, ?block,
+        stream.asks_head);
+    if (end_stream && !content.whole(?follows)) {
         ret Offer{status: OFFER_ERROR, consumed: 0, produced: 0,
             stream_id: id, error: ERROR_PROTOCOL};
     }
@@ -3283,13 +2981,9 @@ fun send_section[T](engine: *Engine[T], id: u64, outbound: *section.Outbound,
     or (kind == HEADER_TRAILERS) { stream.trailers_sent = true; }
     or (kind != HEADER_INFORMATIONAL) {
         if (kind == HEADER_REQUEST) { stream.asks_head = section.asks_head(?block); }
-        stream.initial_headers_sent     = true;
-        stream.outbound_has_length      = block.has_content_length;
-        stream.outbound_declared_length = block.content_length;
-        stream.outbound_body_forbidden  = kind == HEADER_RESPONSE
-            && (block.status == status.NO_CONTENT || block.status == status.NOT_MODIFIED
-            || stream.asks_head);
+        stream.initial_headers_sent = true;
     }
+    stream.outbound       = follows;
     engine.output_streams = engine.output_streams + 1;
     wake_stream[T](engine, stream);
     ret Offer{status: OFFER_OUTPUT, consumed: outbound.count,
@@ -3317,20 +3011,17 @@ pub fun offer_data[T](engine: *Engine[T], id: u64, input: *u8,
     }
     if (take > limits.max_chunk_bytes) { take = limits.max_chunk_bytes; }
     val final: bool = end_stream && take == length;
-    if (stream.outbound_body_forbidden && take != 0) {
+    if (stream.outbound.forbidden && take != 0) {
         ret Offer{status: OFFER_ERROR, consumed: 0, produced: 0,
             stream_id: id, error: ERROR_PROTOCOL};
     }
     if (stream.outbound_body_chunks >= limits.max_chunks
         || take::u64 > limits.max_bytes
-        || stream.outbound_body_bytes > limits.max_bytes - take::u64) {
+        || stream.outbound.counted > limits.max_bytes - take::u64) {
         ret Offer{status: OFFER_ERROR, consumed: 0, produced: 0,
             stream_id: id, error: ERROR_LIMIT};
     }
-    if (stream.outbound_has_length
-        && (stream.outbound_body_bytes + take::u64 > stream.outbound_declared_length
-        || (final && stream.outbound_body_bytes + take::u64
-        != stream.outbound_declared_length))) {
+    if (!content.admits(?stream.outbound, take::u64, final)) {
         ret Offer{status: OFFER_ERROR, consumed: 0, produced: 0,
             stream_id: id, error: ERROR_PROTOCOL};
     }
@@ -3349,10 +3040,10 @@ pub fun offer_data[T](engine: *Engine[T], id: u64, input: *u8,
     if (take != 0) {
         memory.raw_copy(?stream.memory.output.data[prefix_length], input, take);
     }
-    stream.output_length        = prefix_length + take;
-    stream.output_offset        = 0;
-    stream.output_end_stream    = final;
-    stream.outbound_body_bytes  = stream.outbound_body_bytes + take::u64;
+    stream.output_length     = prefix_length + take;
+    stream.output_offset     = 0;
+    stream.output_end_stream = final;
+    content.take(?stream.outbound, take::u64, final);
     stream.outbound_body_chunks = stream.outbound_body_chunks + 1;
     engine.output_streams       = engine.output_streams + 1;
     wake_stream[T](engine, stream);
@@ -3464,8 +3155,7 @@ fun handle_fin[T](engine: *Engine[T], stream: *Stream) Event {
         ret base_event[T](engine, EVENT_NONE);
     }
     if (!stream.final_headers_received || stream.qpack_blocked
-        || (stream.inbound_has_length && !stream.inbound_body_forbidden
-        && stream.inbound_body_bytes != stream.inbound_declared_length)) {
+        || !content.whole(?stream.inbound)) {
         ret stream_failure[T](engine, stream, H3_REQUEST_INCOMPLETE);
     }
     close_remote_side[T](engine, stream);
@@ -3554,7 +3244,7 @@ fun process_one_stream[T](engine: *Engine[T], stream: *Stream) Event {
     if (!stream.live || stream_terminal(stream)) { ret base_event[T](engine, EVENT_NONE); }
     if (stream.kept)                             { ret base_event[T](engine, EVENT_NONE); }
     if (stream.held)                             { ret held_event[T](engine, stream); }
-    if (stream.starved)                          { ret base_event[T](engine, EVENT_NONE); }
+    if (listed(stream, LIST_STARVED))            { ret base_event[T](engine, EVENT_NONE); }
     if (stream.qpack_blocked)                    { ret poll_blocked_reset[T](engine, stream); }
     if ((stream.kind == STREAM_REQUEST || stream.kind == STREAM_CONTROL)
         && stream.frame_started && stream.parser.remaining == 0) {
@@ -3595,15 +3285,15 @@ fun decoder_stream_usable[T](engine: *Engine[T]) bool {
 # true exactly when servicing the stream can make progress without news from
 # the transport or the application
 fun stream_has_work[T](engine: *Engine[T], stream: *Stream) bool {
-    if (!stream.live)                             { ret false; }
-    if (stream.retry_pending)                     { ret true; }
-    if (owes_feedback(stream) && !stream.starved) { ret true; }
-    if (stream_terminal(stream))                  { ret false; }
-    if (stream.held && !stream.kept)              { ret true; }
+    if (!stream.live)                                           { ret false; }
+    if (stream.retry_pending)                                   { ret true; }
+    if (owes_feedback(stream) && !listed(stream, LIST_STARVED)) { ret true; }
+    if (stream_terminal(stream))                                { ret false; }
+    if (stream.held && !stream.kept)                            { ret true; }
     if (stream.kind == STREAM_REQUEST && !stream.write_parked
         && output_pending(stream)) { ret true; }
-    if (stream.starved || stream.kept) { ret false; }
-    if (stream.qpack_blocked)          { ret !stream.blocked_listed || stream.probe_pending; }
+    if (listed(stream, LIST_STARVED) || stream.kept) { ret false; }
+    if (stream.qpack_blocked)                        { ret !listed(stream, LIST_BLOCKED) || stream.probe_pending; }
     if ((stream.kind == STREAM_REQUEST || stream.kind == STREAM_CONTROL)
         && stream.frame_started && stream.parser.remaining == 0) { ret true; }
     if (stream.input_offset != stream.input_length) {
@@ -3618,9 +3308,9 @@ fun stream_has_work[T](engine: *Engine[T], stream: *Stream) bool {
 
 fun note_ready[T](engine: *Engine[T], report: TransportReady) {
     if (report.handle.id > MAX_STREAM_ID) { ret; }
-    val slot: usize = index_find[T](engine, report.handle.id);
-    if (slot == NO_SLOT) { ret; }
-    val stream: *Stream = slot_stream[T](engine, slot);
+    val entry: *streams.Entry = streams.find(?engine.table, report.handle.id);
+    if (entry == nil) { ret; }
+    val stream: *Stream = stream_of(entry);
     if (stream.transport_stream.source != report.handle.source
         || stream.transport_stream.index != report.handle.index
         || stream.transport_stream.generation != report.handle.generation) { ret; }
@@ -3680,22 +3370,22 @@ fun service_stream[T](engine: *Engine[T], stream: *Stream) Event {
 # tail while it still has work, which keeps the order round-robin
 fun service_ready[T](engine: *Engine[T], blocked: bool, pending: bool) Event {
     var output_blocked: bool  = blocked;
-    var budget:         usize = engine.ready_count;
+    var budget:         usize = engine.lists[LIST_READY].count;
     if (budget > SERVICE_BUDGET) { budget = SERVICE_BUDGET; }
     for (budget != 0) {
         budget = budget - 1;
-        val stream: *Stream = ready_pop[T](engine);
+        val stream: *Stream = list_pop[T](engine, LIST_READY);
         if (stream == nil) { brk; }
-        engine.slot_visits = engine.slot_visits + 1;
+        engine.stream_visits = engine.stream_visits + 1;
         val result: Event = service_stream[T](engine, stream);
         if (result.kind == EVENT_ERROR || result.kind == EVENT_CANCELLED) { ret result; }
         wake_stream[T](engine, stream);
         if (result.kind == EVENT_BLOCKED) { output_blocked = true; }
         or (result.kind != EVENT_NONE)    { ret result; }
     }
-    if (pending || engine.ready_count != 0) { ret base_event[T](engine, EVENT_PENDING); }
-    if (engine.memory_refused)              { ret base_event[T](engine, EVENT_MEMORY_BLOCKED); }
-    if (output_blocked)                     { ret base_event[T](engine, EVENT_BLOCKED); }
+    if (pending || engine.lists[LIST_READY].count != 0) { ret base_event[T](engine, EVENT_PENDING); }
+    if (engine.memory_refused)                          { ret base_event[T](engine, EVENT_MEMORY_BLOCKED); }
+    if (output_blocked)                                 { ret base_event[T](engine, EVENT_BLOCKED); }
     ret base_event[T](engine, EVENT_NONE);
 }
 
@@ -3835,20 +3525,15 @@ pub fun release_stream[T](engine: *Engine[T], id: u64, generation: u64) bool {
 # once per connection
 fun release_all[T](engine: *Engine[T]) {
     var i: usize = 0;
-    for (i < engine.stream_capacity) {
-        release_stream_memory[T](engine, slot_stream[T](engine, i));
+    for (i < streams.capacity(?engine.table)) {
+        release_stream_memory[T](engine, stream_at[T](engine, i));
         i = i + 1;
     }
     release_table[T](engine, ?engine.inbound_memory);
     release_table[T](engine, ?engine.outbound_memory);
     if (engine.encoder.held) { release_chunk[T](engine, engine.encoder.chunk); }
     if (engine.decoder.held) { release_chunk[T](engine, engine.decoder.chunk); }
-    records.destroy(?engine.records, engine.source, engine.account);
-    release_chunk[T](engine, engine.index_chunk);
-    engine.stream_capacity = 0;
-    engine.stream_index    = nil;
-    engine.index_capacity  = 0;
-    engine.free_head       = NO_SLOT;
+    streams.destroy(?engine.table, engine.source, engine.account);
 }
 
 # returns every borrowed record and buffer to the account and the engine to the
@@ -3867,12 +3552,12 @@ pub fun destroy[T](engine: *Engine[T]) bool {
     # the transport close reclaims every handle whose release is still owed
     if (engine.active_requests != 0
         || (engine.state != CLOSED
-        && (engine.releasing_count != 0 || engine.rejected_count != 0))) {
+        && (engine.lists[LIST_RELEASING].count != 0 || engine.rejected_count != 0))) {
         ret false;
     }
     var i: usize = 0;
-    for (i < engine.stream_capacity) {
-        if (slot_stream[T](engine, i).live && slot_stream[T](engine, i).held) { ret false; }
+    for (i < streams.capacity(?engine.table)) {
+        if (stream_at[T](engine, i).live && stream_at[T](engine, i).held) { ret false; }
         i = i + 1;
     }
     release_all[T](engine);
@@ -3890,7 +3575,7 @@ pub fun detach_exchange[T](engine: *Engine[T], id: u64,
     }
     val detached: *exchange.Exchange = stream.exchange;
     stream.exchange = nil;
-    exchange_unlink[T](engine, stream);
+    list_remove[T](engine, LIST_EXCHANGE, stream);
     ret detached;
 }
 
@@ -3952,10 +3637,11 @@ pub fun tick[T](engine: *Engine[T]) Event {
     if (!scope_active(engine.scope)) {
         ret fail_connection[T](engine, ERROR_CANCELLED, H3_REQUEST_CANCELLED);
     }
-    var slot: usize = engine.exchange_head;
-    for (slot != NO_SLOT) {
-        val stream: *Stream = slot_stream[T](engine, slot);
-        slot = stream.exchange_next;
+    val list:  *streams.List  = ?engine.lists[LIST_EXCHANGE];
+    var entry: *streams.Entry = list.head;
+    for (entry != nil) {
+        val stream: *Stream = stream_of(entry);
+        entry = streams.list_next(list, entry);
         if (!stream_terminal(stream) && !scope_active(stream.exchange.scope)) {
             exchange.settle_cancellation(stream.exchange);
             val result: Event = stream_failure[T](engine, stream, H3_REQUEST_CANCELLED);
@@ -4902,7 +4588,7 @@ test destroy__recycles_storage_for_second_connection {
         || fixture.engine.outbound_sections.valid
         || fixture.engine.critical.initialized
         || fixture.engine.inbound_table.insert_count != 0
-        || fixture.engine.releasing_count != 0) { ret 8; }
+        || fixture.engine.lists[LIST_RELEASING].count != 0) { ret 8; }
     if (destroy[TestTransport](?fixture.engine)) { ret 9; }
     reset_io(?fixture, SERVER);
     if (!start_engine(?fixture, SERVER, test_config())) { ret 10; }
@@ -5351,7 +5037,7 @@ test limits__body_chunks_and_frames_transactional {
     process[TestTransport](?outbound.engine);
     val exhausted: Offer = offer_data[TestTransport](?outbound.engine, 0, ?payload[2], 1, true);
     if (exhausted.status != OFFER_ERROR || exhausted.error != ERROR_LIMIT
-        || stream_for[TestTransport](?outbound.engine, 0).outbound_body_bytes != 2
+        || stream_for[TestTransport](?outbound.engine, 0).outbound.counted != 2
         || stream_for[TestTransport](?outbound.engine, 0).outbound_body_chunks != 1) { ret 10; }
     ret 0;
 }
@@ -5528,7 +5214,7 @@ test unidirectional__unknown_stream_released {
     }
     if (!wire.released || wire.credited != 2) { ret 3; }
     if (fixture.engine.active_peer_unidirectional != 1
-        || fixture.engine.releasing_count != 0
+        || fixture.engine.lists[LIST_RELEASING].count != 0
         || fixture.engine.state != OPEN || fixture.io.close_calls != 0) { ret 4; }
     ret 0;
 }
@@ -5542,7 +5228,7 @@ test open_request__refused_binding_releases {
     if (open_request[TestTransport](?fixture.engine, ?storage.exchange) != NO_STREAM
         || stream_for[TestTransport](?fixture.engine, 0) != nil) { ret 3; }
     if (fixture.engine.state != OPEN || fixture.io.close_calls != 0
-        || fixture.engine.releasing_count != 1) { ret 4; }
+        || fixture.engine.lists[LIST_RELEASING].count != 1) { ret 4; }
     var i:     usize     = 0;
     var found: *TestWire = nil;
     for (i < fixture.io.capacity) {
@@ -5556,11 +5242,11 @@ test open_request__refused_binding_releases {
     found.reset_acked = true;
     found.stop_acked  = true;
     var settled: usize = 0;
-    for (settled < 16 && fixture.engine.releasing_count != 0) {
+    for (settled < 16 && fixture.engine.lists[LIST_RELEASING].count != 0) {
         process[TestTransport](?fixture.engine);
         settled = settled + 1;
     }
-    if (fixture.engine.releasing_count != 0 || !found.released
+    if (fixture.engine.lists[LIST_RELEASING].count != 0 || !found.released
         || fixture.engine.state != OPEN || fixture.io.close_calls != 0) { ret 6; }
     ret 0;
 }
@@ -5644,8 +5330,8 @@ test place_unidirectional__full_table_waits_for_settling {
     var bytes:  [16]u8;
     val length: usize = static_request(?bytes[0], 16);
     var id:     u64   = 0;
-    for (fixture.engine.free_head != NO_SLOT
-        || fixture.engine.stream_capacity < max_streams(configured)) {
+    for (fixture.engine.table.free != nil
+        || streams.capacity(?fixture.engine.table) < max_streams(configured)) {
         if (id == 64 || peer_stream(?fixture, id, ?bytes[0], length, false) == nil) { ret 2; }
         val opened: Event = drive(?fixture, EVENT_REQUEST_HEADERS, 32);
         if (opened.kind != EVENT_REQUEST_HEADERS
@@ -5880,7 +5566,7 @@ fun settle_blocked(fixture: *Fixture) bool {
     ret false;
 }
 
-test index__survives_tombstone_churn {
+test index__churn_loses_no_stream {
     var fixture: Fixture;
     if (!make_fixture(?fixture, CLIENT, test_config())
         || client_handshake(?fixture).kind != EVENT_SETTINGS) { ret 1; }
@@ -5911,8 +5597,8 @@ test index__survives_tombstone_churn {
         previous = id;
         round    = round + 1;
     }
-    if (fixture.engine.index_rebuilds == 0
-        || fixture.engine.index_tombstones > fixture.engine.index_capacity / 4) { ret 8; }
+    if (!streams.sound(?fixture.engine.table, fixture.engine.active_requests
+        + fixture.engine.active_peer_unidirectional)) { ret 8; }
     if (fixture.engine.active_requests != 1 || fixture.io.close_calls != 0) { ret 9; }
     # the free list still hands out every remaining slot
     if (open_request[TestTransport](?fixture.engine, nil) == NO_STREAM
@@ -6089,11 +5775,11 @@ test release_stream__unacknowledged_settles_in_process {
         || stream_for[TestTransport](?fixture.engine, 0) != nil
         || fixture.account.used[0] != 0 || wire.released) { ret 3; }
     process[TestTransport](?fixture.engine);
-    if (wire.released || fixture.engine.releasing_count != 1) { ret 4; }
+    if (wire.released || fixture.engine.lists[LIST_RELEASING].count != 1) { ret 4; }
     wire.reset_acked = true;
     wire.stop_acked  = true;
     process[TestTransport](?fixture.engine);
-    if (!wire.released || fixture.engine.releasing_count != 0) { ret 5; }
+    if (!wire.released || fixture.engine.lists[LIST_RELEASING].count != 0) { ret 5; }
     ret 0;
 }
 
@@ -6154,8 +5840,8 @@ test qpack_blocking__insert_wakes_only_satisfied_streams {
         || drive(?fixture, EVENT_BLOCKED, 32).kind != EVENT_BLOCKED) { ret 2; }
     val one: *Stream = stream_for[TestTransport](?fixture.engine, 0);
     val two: *Stream = stream_for[TestTransport](?fixture.engine, 4);
-    if (one == nil || two == nil || !one.blocked_listed || !two.blocked_listed
-        || one.queued || two.queued || fixture.engine.blocked_head != one.slot) { ret 3; }
+    if (one == nil || two == nil || !listed(one, LIST_BLOCKED) || !listed(two, LIST_BLOCKED)
+        || listed(one, LIST_READY) || listed(two, LIST_READY) || fixture.engine.lists[LIST_BLOCKED].head != ?one.entry) { ret 3; }
     var instructions: [6]u8;
     insert_instructions(?instructions[0]);
     val encoder: *TestWire = peer_stream(?fixture, 6, ?instructions[0], 6, false);
@@ -6167,12 +5853,12 @@ test qpack_blocking__insert_wakes_only_satisfied_streams {
     }
     # the satisfied stream is queued, the other stays parked on the blocked list
     if (fixture.engine.inbound_table.insert_count != 1
-        || !one.queued || one.blocked_listed
-        || two.queued || !two.blocked_listed
-        || fixture.engine.blocked_head != two.slot) { ret 5; }
+        || !listed(one, LIST_READY) || listed(one, LIST_BLOCKED)
+        || listed(two, LIST_READY) || !listed(two, LIST_BLOCKED)
+        || fixture.engine.lists[LIST_BLOCKED].head != ?two.entry) { ret 5; }
     val first: Event = drive(?fixture, EVENT_REQUEST_HEADERS, 16);
     if (first.stream_id != 0 || first.headers.count != 4
-        || !two.qpack_blocked || two.queued) { ret 6; }
+        || !two.qpack_blocked || listed(two, LIST_READY)) { ret 6; }
     var second_insert: [3]u8;
     second_insert[0] = 0xc0;
     second_insert[1] = 1;
@@ -6186,7 +5872,7 @@ test qpack_blocking__insert_wakes_only_satisfied_streams {
     }
     if (second.kind != EVENT_REQUEST_HEADERS || second.headers.count != 4
         || fixture.engine.inbound_table.insert_count != 2
-        || fixture.engine.blocked_head != NO_SLOT
+        || fixture.engine.lists[LIST_BLOCKED].head != nil
         || fixture.engine.inbound_sections.blocked_count != 0) { ret 7; }
     ret 0;
 }
@@ -6245,7 +5931,7 @@ test pending__budget_limited_call_until_queue_drains {
         if (open_request[TestTransport](?fixture.engine, nil) == NO_STREAM) { ret 2; }
         i = i + 1;
     }
-    if (!settle(?fixture) || fixture.engine.ready_count != 0) { ret 3; }
+    if (!settle(?fixture) || fixture.engine.lists[LIST_READY].count != 0) { ret 3; }
     var request: [4]field.Field;
     request[0] = field.Field{name: view.view(":method", 7), value: view.view("GET", 3),
         sensitive: false};
@@ -6334,9 +6020,8 @@ fun request_set_bytes() usize {
 
 # the first record chunk and the index an initialized engine holds
 #[testing]
-fun idle_bytes(records_count: usize, index_count: usize) usize {
-    ret round16(records_count * $size_of(Stream))
-        + round16(index_count * $size_of(StreamIndexEntry));
+fun idle_bytes(records_count: usize) usize {
+    ret round16(records_count * $size_of(Stream)) + round16(streams.index_bytes(records_count));
 }
 
 #[testing]
@@ -6385,8 +6070,8 @@ test memory__idle_engine_and_request_set {
     configured.max_peer_unidirectional = 4;
     var fixture: Fixture;
     if (!make_fixture(?fixture, CLIENT, configured)
-        || fixture.account.used[1] != idle_bytes(8, 16)
-        || fixture.account.used[0] != 0 || fixture.engine.stream_capacity != 8) { ret 1; }
+        || fixture.account.used[1] != idle_bytes(8)
+        || fixture.account.used[0] != 0 || streams.capacity(?fixture.engine.table) != 8) { ret 1; }
     # the peer's critical streams and an ignored one borrow nothing
     if (client_handshake(?fixture).kind != EVENT_SETTINGS) { ret 2; }
     var encoder: [1]u8;
@@ -6403,13 +6088,13 @@ test memory__idle_engine_and_request_set {
         || !settle(?fixture)) { ret 3; }
     if (fixture.engine.active_peer_unidirectional != 4
         || fixture.account.used[0] != 0
-        || fixture.account.used[1] != idle_bytes(8, 16)) { ret 4; }
+        || fixture.account.used[1] != idle_bytes(8)) { ret 4; }
     val ignored: *Stream = stream_for[TestTransport](?fixture.engine, 15);
     if (ignored == nil || ignored.kind != STREAM_IGNORED || ignored.memory_held
         || ignored.memory.read != ?fixture.engine.discard[0]) { ret 5; }
     val id: u64 = open_request[TestTransport](?fixture.engine, nil);
     if (id == NO_STREAM || fixture.account.used[0] != request_set_bytes()
-        || fixture.account.used[1] != idle_bytes(8, 16)) { ret 6; }
+        || fixture.account.used[1] != idle_bytes(8)) { ret 6; }
     var request: [4]field.Field;
     test_request_fields(?request[0]);
     if (send_headers[TestTransport](?fixture.engine, id, ?request[0], 4, true, false).status
@@ -6423,7 +6108,7 @@ test memory__idle_engine_and_request_set {
     wire.stop_acked  = true;
     if (!release_stream[TestTransport](?fixture.engine, id, generation)
         || fixture.account.used[0] != 0
-        || fixture.account.used[1] != idle_bytes(8, 16)) { ret 9; }
+        || fixture.account.used[1] != idle_bytes(8)) { ret 9; }
     # a closed request the host never released gives its set back at destroy
     val kept: u64 = open_request[TestTransport](?fixture.engine, nil);
     if (kept == NO_STREAM
@@ -6496,9 +6181,9 @@ test records__grow_in_place {
         if (i < 3)               { first[i] = stream_for[TestTransport](?fixture.engine, ids[i]); }
         i = i + 1;
     }
-    if (fixture.engine.stream_capacity < 43 || fixture.engine.records.chunk_count < 2
-        || fixture.engine.index_capacity < 2 * fixture.engine.stream_capacity
-        || fixture.engine.index_rebuilds == 0) { ret 3; }
+    if (streams.capacity(?fixture.engine.table) < 43
+        || !streams.sound(?fixture.engine.table, 40
+        + fixture.engine.active_peer_unidirectional)) { ret 3; }
     val grown: usize = fixture.account.used[1];
     i = 0;
     for (i < 3) {
@@ -6541,7 +6226,7 @@ test memory__refused_record_parks_unidirectional {
     configured.initial_streams = 1;
     var fixture: Fixture;
     if (!make_fixture(?fixture, SERVER, configured)
-        || fixture.engine.stream_capacity != 1
+        || streams.capacity(?fixture.engine.table) != 1
         || server_handshake(?fixture).kind != EVENT_SETTINGS) { ret 1; }
     fixture.account.budgets[1] = fixture.account.used[1];
     var request_bytes:  [16]u8;
@@ -6549,7 +6234,7 @@ test memory__refused_record_parks_unidirectional {
     if (peer_stream(?fixture, 0, ?request_bytes[0], request_length, false) == nil) { ret 2; }
     val rejected: Event = drive(?fixture, EVENT_STREAM_ERROR, 16);
     if (rejected.stream_id != 0 || rejected.code != H3_REQUEST_REJECTED
-        || fixture.engine.stream_capacity != 1 || fixture.account.used[0] != 0) { ret 3; }
+        || streams.capacity(?fixture.engine.table) != 1 || fixture.account.used[0] != 0) { ret 3; }
     var encoder: [1]u8;
     encoder[0] = frame.STREAM_QPACK_ENCODER::u8;
     if (peer_stream(?fixture, 6, ?encoder[0], 1, false) == nil
@@ -6561,7 +6246,7 @@ test memory__refused_record_parks_unidirectional {
         || fixture.engine.state != OPEN || fixture.io.close_calls != 0) { ret 5; }
     fixture.account.budgets[1] = 1 << 25;
     if (!settle(?fixture) || fixture.engine.accept_parked
-        || fixture.engine.stream_capacity != 2 || fixture.io.accepts != accepts) { ret 6; }
+        || streams.capacity(?fixture.engine.table) != 2 || fixture.io.accepts != accepts) { ret 6; }
     val placed: *Stream = stream_for[TestTransport](?fixture.engine, 6);
     if (placed == nil || placed.kind != STREAM_QPACK_ENCODER
         || fixture.engine.active_peer_unidirectional != 2) { ret 7; }
@@ -6619,30 +6304,30 @@ test memory__table_held_while_it_has_entries {
     var fixture: Fixture;
     if (!make_fixture(?fixture, SERVER, test_config())
         || server_handshake(?fixture).kind != EVENT_SETTINGS || !settle(?fixture)
-        || fixture.account.used[1] != idle_bytes(8, 16)) { ret 1; }
+        || fixture.account.used[1] != idle_bytes(8)) { ret 1; }
     var instructions: [6]u8;
     insert_instructions(?instructions[0]);
     val wire: *TestWire = peer_stream(?fixture, 6, ?instructions[0], 3, false);
     # a capacity alone takes nothing
     if (wire == nil || !settle(?fixture) || fixture.engine.inbound_table.capacity != 128
-        || fixture.account.used[1] != idle_bytes(8, 16)) { ret 2; }
+        || fixture.account.used[1] != idle_bytes(8)) { ret 2; }
     wire_feed(?fixture.io, wire, ?instructions[3], 3, false);
     if (!settle(?fixture) || fixture.engine.inbound_table.count != 1
-        || fixture.account.used[1] != idle_bytes(8, 16) + table_bytes()) { ret 3; }
+        || fixture.account.used[1] != idle_bytes(8) + table_bytes()) { ret 3; }
     var empty: [1]u8;
     empty[0] = 0x20;
     wire_feed(?fixture.io, wire, ?empty[0], 1, false);
     if (!settle(?fixture) || fixture.engine.inbound_table.count != 0
         || fixture.engine.inbound_table.insert_count != 1
-        || fixture.account.used[1] != idle_bytes(8, 16)) { ret 4; }
+        || fixture.account.used[1] != idle_bytes(8)) { ret 4; }
     # the table goes on from the same insert count, and a split instruction
     # keeps only what holds its bytes
     wire_feed(?fixture.io, wire, ?instructions[1], 3, false);
     if (!settle(?fixture) || fixture.engine.peer_inserts.input_length != 1
-        || fixture.account.used[1] <= idle_bytes(8, 16)) { ret 5; }
+        || fixture.account.used[1] <= idle_bytes(8)) { ret 5; }
     wire_feed(?fixture.io, wire, ?instructions[4], 2, false);
     if (!settle(?fixture) || fixture.engine.inbound_table.insert_count != 2
-        || fixture.account.used[1] != idle_bytes(8, 16) + table_bytes()) { ret 6; }
+        || fixture.account.used[1] != idle_bytes(8) + table_bytes()) { ret 6; }
     ret 0;
 }
 
@@ -6655,17 +6340,17 @@ test memory__outbound_table_and_queue_given_back {
     val name:   view.View = view.view("x-a", 3);
     val value:  view.View = view.view("b", 1);
     if (!set_qpack_capacity[TestTransport](?fixture.engine, 128)
-        || fixture.account.used[1] != idle_bytes(8, 16)) { ret 2; }
+        || fixture.account.used[1] != idle_bytes(8)) { ret 2; }
     fixture.account.budgets[1] = fixture.account.used[1];
     if (insert_qpack[TestTransport](?fixture.engine, name, value, false, ?output[0], 128)
         || fixture.engine.outbound_table.insert_count != 0
-        || fixture.account.used[1] != idle_bytes(8, 16)) { ret 3; }
+        || fixture.account.used[1] != idle_bytes(8)) { ret 3; }
     fixture.account.budgets[1] = 1 << 25;
     if (!insert_qpack[TestTransport](?fixture.engine, name, value, false, ?output[0], 128)
         || !settle(?fixture)
-        || fixture.account.used[1] != idle_bytes(8, 16) + table_bytes()) { ret 4; }
+        || fixture.account.used[1] != idle_bytes(8) + table_bytes()) { ret 4; }
     if (!set_qpack_capacity[TestTransport](?fixture.engine, 0) || !settle(?fixture)
-        || fixture.account.used[1] != idle_bytes(8, 16)) { ret 5; }
+        || fixture.account.used[1] != idle_bytes(8)) { ret 5; }
     val wire: *TestWire = test_wire(?fixture.io, fixture.engine.local_encoder.stream);
     # the type, both capacities and the entry, in order across the borrowed queue
     if (wire == nil || wire.output_length != 10 || wire.output[0] != 2
@@ -6989,7 +6674,7 @@ test memory__refused_field_section_resumes {
     fixture.account.budgets[1] = 1 << 25;
     if (drive(?fixture, EVENT_BLOCKED, 16).kind != EVENT_BLOCKED
         || fixture.engine.inbound_sections.blocked_count != 1
-        || fixture.account.used[1] != idle_bytes(8, 16) + table_bytes()) { ret 6; }
+        || fixture.account.used[1] != idle_bytes(8) + table_bytes()) { ret 6; }
     var instructions: [6]u8;
     insert_instructions(?instructions[0]);
     if (peer_stream(?fixture, 6, ?instructions[0], 6, false) == nil
@@ -7013,7 +6698,7 @@ test memory__refused_feedback_stays_owed {
     decoder.write_blocked = true;
     var filler: [QUEUE_INLINE]u8;
     if (!queue_push(?fixture.engine.decoder, ?filler[0], QUEUE_INLINE)) { ret 3; }
-    fixture.account.budgets[1] = idle_bytes(8, 16);
+    fixture.account.budgets[1] = idle_bytes(8);
     fixture.account.budgets[0] = fixture.account.used[0];
     wire_reset(?fixture.io, first, H3_REQUEST_CANCELLED);
     if (drive(?fixture, EVENT_STREAM_RESET, 16).kind != EVENT_STREAM_RESET) { ret 4; }
@@ -7036,7 +6721,7 @@ test memory__refused_feedback_stays_owed {
         || !release_stream[TestTransport](?fixture.engine, 0, generation)) { ret 8; }
     wire_unblock(?fixture.io, decoder);
     if (!settle(?fixture) || fixture.engine.decoder.held
-        || fixture.account.used[1] != idle_bytes(8, 16)
+        || fixture.account.used[1] != idle_bytes(8)
         || decoder.output_length != sent + QUEUE_INLINE + 2
         || decoder.output[sent + QUEUE_INLINE] + decoder.output[sent + QUEUE_INLINE + 1]
         != 0x84) { ret 9; }
@@ -7076,7 +6761,7 @@ test memory__connection_footprint_covers_peak {
         || !grow_streams[TestTransport](?fixture.engine, false)
         || grow_streams[TestTransport](?fixture.engine, false)) { ret 4; }
     # less the old index, which the last step returned
-    if (fixture.account.used[1] != footprint - round16(index_bytes(8))) { ret 5; }
+    if (fixture.account.used[1] != footprint - round16(streams.index_bytes(4))) { ret 5; }
     ret 0;
 }
 

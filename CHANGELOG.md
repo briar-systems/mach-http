@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+### Added
+
+- `http.core.streams` is the table of a multiplexed connection's streams and the lists they are on, and `http.core.content` counts a message's content against what its head said. The HTTP/2 and HTTP/3 engines each had their own of both. #292
+
+### Changed
+
+- **Breaking.** `h2.connection` and `h3.connection` lose `NO_SLOT`, `StreamIndexEntry` and, in HTTP/2, `StreamLink` and `StreamList`, and the fields of `Stream` and `Engine` that held them. An engine stays in place from `init` to `destroy`. #292
+
+### Fixed
+
+- The HTTP/2 client takes the answer to a `HEAD` that states a length and ends with an empty DATA frame, where it reset the stream. Both engines let a server send one. #292
+
 ## [0.32.5] - 2026-12-25
 
 ### Added
