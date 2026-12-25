@@ -9,6 +9,7 @@
 
 ### Changed
 
+- **Breaking:** `h1.parser.init_request` and `init_response` take no line buffer (#275). A line is read into the storage and its parts stay there, so `max_header_line` can be as large as `max_header_bytes` and a slot of `h1.connection` borrows one buffer less. The storage holds the lines as they are on the wire, and `slot_storage_bytes` now defaults to 49152.
 - **Breaking:** `h3.qpack.field_decoder_init` takes no scratch buffer (#271). Strings are decoded where they stay, so an `h3` request set is one buffer smaller and `REQUEST_BUFFERS` is 7.
 - **Breaking:** `h2.hpack.decoder_feed` and `h3.qpack.field_decoder_feed` answer `DECODE_DROPPED`, and not `DECODE_ERROR`, for a block past a field, string or list limit, and `DECODE_NEED_ROOM` for one that outgrew buffers smaller than the limits (#271).
 

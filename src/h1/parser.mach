@@ -90,14 +90,16 @@ pub rec Parsed {
 }
 
 # parsed views live until reset; body borrows only the current feed input
+#
+# a line is built in the storage right after what the message keeps, and its parts
+# stay where they were read. so the storage has to hold the head and the trailers
+# as they are on the wire, with room for a chunk line in between
 pub rec Parser {
     kind:                    Kind;
     phase:                   Phase;
     limits:                  Limits;
     parsed:                  Parsed;
     response_request_method: method.Kind;
-    line:                    *u8;
-    line_capacity:           usize;
     line_length:             usize;
     saw_cr:                  bool;
     storage:                 *u8;
@@ -174,6 +176,16 @@ fun feed_result(parser: *Parser, status: FeedStatus, consumed: usize) Feed {
         body_final: false, error: parser.error, error_offset: parser.error_offset};
 }
 
+# the line being read, which is never longer than the storage has room for
+fun line_of(parser: *Parser) *u8 {
+    ret ?parser.storage[parser.storage_length];
+}
+
+# keeps the first `length` bytes of the line. it stays where it is
+fun keep_line(parser: *Parser, length: usize) {
+    parser.storage_length = parser.storage_length + length;
+}
+
 fun account_wire(parser: *Parser, amount: u64) {
     if (amount > (-1)::u64 - parser.wire_bytes) { parser.wire_bytes = (-1)::u64; }
     or                                          { parser.wire_bytes = parser.wire_bytes + amount; }
@@ -200,30 +212,19 @@ fun take_line(parser: *Parser, input: *u8, input_length: usize, offset: *usize) 
                 fail(parser, ERROR_INVALID_LINE_ENDING);
                 ret LINE_ERROR;
             }
-            if (parser.line_length >= line_limit(parser)
-                || parser.line_length >= parser.line_capacity) {
+            if (parser.line_length >= line_limit(parser)) {
                 fail(parser, line_limit_error(parser));
                 ret LINE_ERROR;
             }
-            parser.line[parser.line_length] = c;
-            parser.line_length              = parser.line_length + 1;
+            if (parser.line_length >= parser.storage_capacity - parser.storage_length) {
+                fail(parser, ERROR_STORAGE_LIMIT);
+                ret LINE_ERROR;
+            }
+            parser.storage[parser.storage_length + parser.line_length] = c;
+            parser.line_length                                         = parser.line_length + 1;
         }
     }
     ret LINE_MORE;
-}
-
-fun stored(parser: *Parser, source: *u8, length: usize, output: *view.View) bool {
-    if (output == nil || (source == nil && length != 0)
-        || length > parser.storage_capacity - parser.storage_length) { ret false; }
-    if (length == 0) {
-        @output = view.view(nil, 0);
-        ret true;
-    }
-    val start: usize = parser.storage_length;
-    memory.raw_copy(?parser.storage[start], source, length);
-    parser.storage_length = parser.storage_length + length;
-    @output               = view.view(?parser.storage[start], length);
-    ret true;
 }
 
 fun exact(data: *u8, length: usize, text: *u8, text_length: usize) bool {
@@ -356,7 +357,7 @@ fun parse_target(raw: view.View, request_method: method.Kind, parsed: *target.Ta
 }
 
 fun parse_request_line(parser: *Parser) bool {
-    val line:   *u8   = parser.line;
+    val line:   *u8   = line_of(parser);
     val length: usize = parser.line_length;
     var first:  usize = length;
     var second: usize = length;
@@ -379,11 +380,7 @@ fun parse_request_line(parser: *Parser) bool {
         fail(parser, ERROR_INVALID_VERSION);
         ret false;
     }
-    var method_view: view.View;
-    if (!stored(parser, line, first, ?method_view)) {
-        fail(parser, ERROR_STORAGE_LIMIT);
-        ret false;
-    }
+    val method_view: view.View = view.view(line, first);
     if (method_view.len > parser.limits.max_method_bytes) {
         fail(parser, ERROR_INVALID_METHOD);
         ret false;
@@ -393,11 +390,7 @@ fun parse_request_line(parser: *Parser) bool {
         fail(parser, ERROR_INVALID_METHOD);
         ret false;
     }
-    var raw_target: view.View;
-    if (!stored(parser, ?line[first + 1], second - first - 1, ?raw_target)) {
-        fail(parser, ERROR_STORAGE_LIMIT);
-        ret false;
-    }
+    val raw_target: view.View = view.view(?line[first + 1], second - first - 1);
     if (raw_target.len > parser.limits.max_target_bytes) {
         fail(parser, ERROR_TARGET_LIMIT);
         ret false;
@@ -406,6 +399,7 @@ fun parse_request_line(parser: *Parser) bool {
         fail(parser, ERROR_INVALID_TARGET);
         ret false;
     }
+    keep_line(parser, second);
     ret true;
 }
 
@@ -420,7 +414,7 @@ fun reason_valid(data: *u8, length: usize) bool {
 }
 
 fun parse_response_line(parser: *Parser) bool {
-    val line:   *u8   = parser.line;
+    val line:   *u8   = line_of(parser);
     val length: usize = parser.line_length;
     if (length < 13 || line[8] != ' ' || line[12] != ' '
         || !parse_version(line, 8, ?parser.parsed.version)) {
@@ -439,10 +433,8 @@ fun parse_response_line(parser: *Parser) bool {
         ret false;
     }
     parser.parsed.status = code;
-    if (!stored(parser, ?line[13], length - 13, ?parser.parsed.reason)) {
-        fail(parser, ERROR_STORAGE_LIMIT);
-        ret false;
-    }
+    parser.parsed.reason = subview(view.view(line, length), 13, length - 13);
+    keep_line(parser, length);
     ret true;
 }
 
@@ -472,7 +464,7 @@ fun field_error(trailers: bool) Error {
 
 fun parse_field_line(parser: *Parser, trailers: bool) bool {
     if (!account_line(parser, trailers)) { ret false; }
-    val line:   *u8   = parser.line;
+    val line:   *u8   = line_of(parser);
     val length: usize = parser.line_length;
     if (length == 0 || line[0] == ' ' || line[0] == '\t') {
         fail(parser, field_error(trailers));
@@ -488,8 +480,8 @@ fun parse_field_line(parser: *Parser, trailers: bool) bool {
         fail(parser, field_error(trailers));
         ret false;
     }
-    val raw_name: view.View = view.view(line, colon);
-    if (!field.valid_name(raw_name)) {
+    val name: view.View = view.view(line, colon);
+    if (!field.valid_name(name)) {
         fail(parser, field_error(trailers));
         ret false;
     }
@@ -501,16 +493,9 @@ fun parse_field_line(parser: *Parser, trailers: bool) bool {
     for (value_end > value_start && (line[value_end - 1] == ' ' || line[value_end - 1] == '\t')) {
         value_end = value_end - 1;
     }
-    val raw_value: view.View = subview(view.view(line, length), value_start, value_end - value_start);
-    if (!field.valid_value(raw_value)) {
+    val value: view.View = subview(view.view(line, length), value_start, value_end - value_start);
+    if (!field.valid_value(value)) {
         fail(parser, field_error(trailers));
-        ret false;
-    }
-    var name:  view.View;
-    var value: view.View;
-    if (!stored(parser, line, colon, ?name)
-        || !stored(parser, ?line[value_start], value_end - value_start, ?value)) {
-        fail(parser, ERROR_STORAGE_LIMIT);
         ret false;
     }
     val item:  field.Field = field.Field{name: name, value: value, sensitive: false};
@@ -521,6 +506,7 @@ fun parse_field_line(parser: *Parser, trailers: bool) bool {
         fail(parser, field_error(trailers));
         ret false;
     }
+    keep_line(parser, value_end);
     ret true;
 }
 
@@ -637,7 +623,7 @@ fun valid_chunk_extensions(data: *u8, length: usize, offset: usize) bool {
 }
 
 fun parse_chunk_size(parser: *Parser) bool {
-    val line:   *u8   = parser.line;
+    val line:   *u8   = line_of(parser);
     val length: usize = parser.line_length;
     if (length == 0) {
         fail(parser, ERROR_INVALID_CHUNK_SIZE);
@@ -673,12 +659,10 @@ fun parse_chunk_size(parser: *Parser) bool {
 }
 
 fun init_common(parser: *Parser, kind: Kind, request_method: method.Kind,
-    line: *u8, line_capacity: usize, storage: *u8, storage_capacity: usize,
+    storage: *u8, storage_capacity: usize,
     fields: *field.Field, field_capacity: usize, trailers: *field.Field,
     trailer_capacity: usize, configured: Limits) bool {
     if (parser == nil || (kind != REQUEST && kind != RESPONSE)
-        || line == nil || line_capacity < configured.max_start_line
-        || line_capacity < configured.max_header_line || line_capacity < configured.max_chunk_line
         || storage == nil || storage_capacity == 0 || fields == nil || trailers == nil
         || field_capacity < configured.max_headers || trailer_capacity < configured.max_trailers
         || !limits_valid(configured)) { ret false; }
@@ -686,8 +670,6 @@ fun init_common(parser: *Parser, kind: Kind, request_method: method.Kind,
     parser.phase                   = START_LINE;
     parser.limits                  = configured;
     parser.response_request_method = request_method;
-    parser.line                    = line;
-    parser.line_capacity           = line_capacity;
     parser.line_length             = 0;
     parser.saw_cr                  = false;
     parser.storage                 = storage;
@@ -713,19 +695,19 @@ fun init_common(parser: *Parser, kind: Kind, request_method: method.Kind,
     ret parser.initialized;
 }
 
-pub fun init_request(parser: *Parser, line: *u8, line_capacity: usize,
-    storage: *u8, storage_capacity: usize, fields: *field.Field, field_capacity: usize,
-    trailers: *field.Field, trailer_capacity: usize, configured: Limits) bool {
-    ret init_common(parser, REQUEST, 0, line, line_capacity, storage, storage_capacity,
+pub fun init_request(parser: *Parser, storage: *u8, storage_capacity: usize,
+    fields: *field.Field, field_capacity: usize, trailers: *field.Field,
+    trailer_capacity: usize, configured: Limits) bool {
+    ret init_common(parser, REQUEST, 0, storage, storage_capacity,
         fields, field_capacity, trailers, trailer_capacity, configured);
 }
 
 pub fun init_response(parser: *Parser, request_method: method.Kind,
-    line: *u8, line_capacity: usize, storage: *u8, storage_capacity: usize,
+    storage: *u8, storage_capacity: usize,
     fields: *field.Field, field_capacity: usize, trailers: *field.Field,
     trailer_capacity: usize, configured: Limits) bool {
     if (request_method < method.GET || request_method > method.EXTENSION) { ret false; }
-    ret init_common(parser, RESPONSE, request_method, line, line_capacity, storage,
+    ret init_common(parser, RESPONSE, request_method, storage,
         storage_capacity, fields, field_capacity, trailers, trailer_capacity, configured);
 }
 
@@ -901,11 +883,10 @@ pub fun finish_eof(parser: *Parser, clean: bool) Feed {
 #[testing]
 fun rejected_request(wire: str) bool {
     var parser:   Parser;
-    var line:     [8192]u8;
     var storage:  [32768]u8;
     var fields:   [100]field.Field;
     var trailers: [32]field.Field;
-    if (!init_request(?parser, ?line[0], 8192, ?storage[0], 32768,
+    if (!init_request(?parser, ?storage[0], 32768,
         ?fields[0], 100, ?trailers[0], 32, limits_default())) { ret false; }
     val length: usize = str_len(wire);
     var offset: usize = 0;
@@ -933,11 +914,10 @@ fun response_summary(wire: str, stride: usize, body_output: *u8,
     body_capacity: usize, summary: *ParseSummary) bool {
     if (wire == nil || stride == 0 || body_output == nil || summary == nil) { ret false; }
     var parser:   Parser;
-    var line:     [8192]u8;
     var storage:  [32768]u8;
     var fields:   [100]field.Field;
     var trailers: [32]field.Field;
-    if (!init_response(?parser, method.GET, ?line[0], 8192, ?storage[0], 32768,
+    if (!init_response(?parser, method.GET, ?storage[0], 32768,
         ?fields[0], 100, ?trailers[0], 32, limits_default())) { ret false; }
     val length:      usize = str_len(wire);
     var offset:      usize = 0;
@@ -976,11 +956,10 @@ test feed__request_survives_every_byte_fragmentation {
     var wire:   [128]u8;
     memory.raw_copy(?wire[0], source, length);
     var parser:   Parser;
-    var line:     [8192]u8;
     var storage:  [32768]u8;
     var fields:   [100]field.Field;
     var trailers: [32]field.Field;
-    if (!init_request(?parser, ?line[0], 8192, ?storage[0], 32768,
+    if (!init_request(?parser, ?storage[0], 32768,
         ?fields[0], 100, ?trailers[0], 32, limits_default())) { ret 1; }
     var body:        [5]u8;
     var body_length: usize = 0;
@@ -1059,19 +1038,17 @@ test feed__body_and_line_limits_fail_at_their_own_boundaries {
     var configured: Limits = limits_default();
     configured.max_body_bytes = 4;
     var parser:   Parser;
-    var line:     [8192]u8;
     var storage:  [32768]u8;
     var fields:   [100]field.Field;
     var trailers: [32]field.Field;
-    if (!init_request(?parser, ?line[0], 8192, ?storage[0], 32768,
+    if (!init_request(?parser, ?storage[0], 32768,
         ?fields[0], 100, ?trailers[0], 32, configured)) { ret 1; }
     val too_large: str = "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\n";
     if (feed(?parser, too_large, str_len(too_large)).status != PARSE_ERROR
         || parser.error != ERROR_BODY_LIMIT) { ret 2; }
     configured                 = limits_default();
     configured.max_header_line = 4;
-    var short_line: [8192]u8;
-    if (!init_request(?parser, ?short_line[0], 8192, ?storage[0], 32768,
+    if (!init_request(?parser, ?storage[0], 32768,
         ?fields[0], 100, ?trailers[0], 32, configured)) { ret 3; }
     val long_header: str = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
     if (feed(?parser, long_header, str_len(long_header)).status != PARSE_ERROR
@@ -1079,13 +1056,67 @@ test feed__body_and_line_limits_fail_at_their_own_boundaries {
     ret 0;
 }
 
+test feed__one_field_may_take_the_whole_head {
+    var configured: Limits = limits_default();
+    configured.max_header_line  = 600;
+    configured.max_header_bytes = 600;
+    var parser:   Parser;
+    var storage:  [700]u8;
+    var fields:   [100]field.Field;
+    var trailers: [32]field.Field;
+    if (!init_request(?parser, ?storage[0], 700,
+        ?fields[0], 100, ?trailers[0], 32, configured)) { ret 1; }
+    val opening: str = "POST /a HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nCookie: ";
+    if (feed(?parser, opening, str_len(opening)).status != PARSE_NEED_INPUT) { ret 2; }
+    var octet: [1]u8;
+    octet[0] = 'c';
+    var i: usize = 0;
+    for (i < 500) {
+        if (feed(?parser, ?octet[0], 1).status != PARSE_NEED_INPUT) { ret 3; }
+        i = i + 1;
+    }
+    val ending: str = "\r\n\r\n";
+    if (feed(?parser, ending, str_len(ending)).status != PARSE_HEADERS) { ret 4; }
+
+    # the parts stay where they were read, and the lines of a body leave them alone
+    val chunks: str  = "1;extension=value\r\nb\r\n0\r\nX-Sum: 1\r\n\r\n";
+    val first:  Feed = feed(?parser, chunks, str_len(chunks));
+    if (first.status != PARSE_BODY || first.body_length != 1
+        || feed(?parser, ?chunks[first.consumed], str_len(chunks) - first.consumed).status
+        != PARSE_MESSAGE) { ret 5; }
+    val cookie: field.Field = parser.parsed.fields.items[2];
+    val sum:    field.Field = parser.parsed.trailers.items[0];
+    if (!exact(parser.parsed.target.raw.data, parser.parsed.target.raw.len, "/a", 2)
+        || !exact(cookie.name.data, cookie.name.len, "Cookie", 6) || cookie.value.len != 500
+        || cookie.value.data[0] != 'c' || cookie.value.data[499] != 'c'
+        || !exact(sum.name.data, sum.name.len, "X-Sum", 5)
+        || !exact(sum.value.data, sum.value.len, "1", 1)) { ret 6; }
+    ret 0;
+}
+
+test feed__a_line_past_the_storage_is_refused {
+    var parser:   Parser;
+    var storage:  [32]u8;
+    var fields:   [100]field.Field;
+    var trailers: [32]field.Field;
+    if (!init_request(?parser, ?storage[0], 32,
+        ?fields[0], 100, ?trailers[0], 32, limits_default())) { ret 1; }
+    # five bytes stay of the first line, which leaves the next one 27
+    val fits: str = "GET / HTTP/1.1\r\nHost: 123456789012345678901\r\n";
+    if (feed(?parser, fits, str_len(fits)).status != PARSE_NEED_INPUT
+        || parser.storage_length != 32) { ret 2; }
+    val more: str = "A";
+    if (feed(?parser, more, 1).status != PARSE_ERROR
+        || parser.error != ERROR_STORAGE_LIMIT) { ret 3; }
+    ret 0;
+}
+
 test feed__http10_close_bodies_and_bodyless_responses_end_exactly {
     var parser:   Parser;
-    var line:     [8192]u8;
     var storage:  [32768]u8;
     var fields:   [100]field.Field;
     var trailers: [32]field.Field;
-    if (!init_response(?parser, method.GET, ?line[0], 8192, ?storage[0], 32768,
+    if (!init_response(?parser, method.GET, ?storage[0], 32768,
         ?fields[0], 100, ?trailers[0], 32, limits_default())) { ret 1; }
     val close_wire: str  = "HTTP/1.0 200 OK\r\n\r\nhello";
     val head:       Feed = feed(?parser, close_wire, str_len(close_wire));

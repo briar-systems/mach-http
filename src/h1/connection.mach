@@ -125,7 +125,8 @@ pub val OFFER_ERROR:   OfferStatus = 5;
 # linger_timeout_ns:  how long a closing server discards input, zero for no linger
 # read_bytes:         the read buffer, held from readability until its input is consumed
 # write_bytes:        the write buffer, held while output is staged
-# slot_storage_bytes: parsed field and trailer bytes per slot
+# slot_storage_bytes: a slot's request line, fields and trailers as they are on the
+#                     wire, with room for a chunk line in between
 # slot_scratch_bytes: serialized head and trailer bytes per slot
 # slot_lane:          the budget lane of per-request slot memory
 # connection_lane:    the budget lane of the read and write buffers
@@ -148,12 +149,10 @@ pub rec Config {
     connection_lane:    u8;
 }
 
-val SLOT_BUFFERS: usize = 5;
+val SLOT_BUFFERS: usize = 4;
 
 # the buffers one live slot borrows, all or nothing, until the slot is swept
 pub rec SlotMemory {
-    line:             *u8;
-    line_capacity:    usize;
     storage:          *u8;
     storage_capacity: usize;
     fields:           *field.Field;
@@ -162,7 +161,7 @@ pub rec SlotMemory {
     trailer_capacity: usize;
     scratch:          *u8;
     scratch_capacity: usize;
-    chunks:           [5]buffers.Chunk;
+    chunks:           [4]buffers.Chunk;
     held:             bool;
 }
 
@@ -290,18 +289,11 @@ pub fun config_default() Config {
         linger_timeout_ns:  5000000000,
         read_bytes:         8192,
         write_bytes:        8192,
-        slot_storage_bytes: 40960,
+        slot_storage_bytes: 49152,
         slot_scratch_bytes: 16384,
         slot_lane:          0,
         connection_lane:    0,
     };
-}
-
-fun line_bytes(configured: parser.Limits) usize {
-    var bytes: usize = configured.max_start_line;
-    if (bytes < configured.max_header_line) { bytes = configured.max_header_line; }
-    if (bytes < configured.max_chunk_line)  { bytes = configured.max_chunk_line; }
-    ret bytes;
 }
 
 # whether init takes `configured` for a pipeline ring of `capacity` slot records,
@@ -313,7 +305,6 @@ pub fun config_valid(configured: Config, capacity: usize) bool {
         && configured.parser.max_headers != 0 && configured.parser.max_trailers != 0
         && configured.parser.max_headers <= (-1)::usize / $size_of(field.Field)
         && configured.parser.max_trailers <= (-1)::usize / $size_of(field.Field)
-        && line_bytes(configured.parser) != 0
         && configured.max_drain_bytes != 0
         && deadline.duration_valid(configured.header_timeout_ns)
         && deadline.optional_valid(configured.request_timeout_ns)
@@ -420,8 +411,7 @@ fun release_write(engine: *Engine) {
 fun acquire_slot_memory(engine: *Engine, slot: *Slot) bool {
     val limits:   parser.Limits      = engine.configured.parser;
     val lane:     u8                 = engine.configured.slot_lane;
-    var requests: [5]buffers.Request = [5]buffers.Request{
-        buffer_request(line_bytes(limits), lane),
+    var requests: [4]buffers.Request = [4]buffers.Request{
         buffer_request(engine.configured.slot_storage_bytes, lane),
         buffer_request(limits.max_headers * $size_of(field.Field), lane),
         buffer_request(limits.max_trailers * $size_of(field.Field), lane),
@@ -434,15 +424,13 @@ fun acquire_slot_memory(engine: *Engine, slot: *Slot) bool {
         ret false;
     }
     engine.memory_blocked        = false;
-    slot.memory.line             = slot.memory.chunks[0].data;
-    slot.memory.line_capacity    = line_bytes(limits);
-    slot.memory.storage          = slot.memory.chunks[1].data;
+    slot.memory.storage          = slot.memory.chunks[0].data;
     slot.memory.storage_capacity = engine.configured.slot_storage_bytes;
-    slot.memory.fields           = slot.memory.chunks[2].data::*field.Field;
+    slot.memory.fields           = slot.memory.chunks[1].data::*field.Field;
     slot.memory.field_capacity   = limits.max_headers;
-    slot.memory.trailers         = slot.memory.chunks[3].data::*field.Field;
+    slot.memory.trailers         = slot.memory.chunks[2].data::*field.Field;
     slot.memory.trailer_capacity = limits.max_trailers;
-    slot.memory.scratch          = slot.memory.chunks[4].data;
+    slot.memory.scratch          = slot.memory.chunks[3].data;
     slot.memory.scratch_capacity = engine.configured.slot_scratch_bytes;
     slot.memory.held             = true;
     ret true;
@@ -608,8 +596,7 @@ fun allocate_server(engine: *Engine, now: time.Instant) usize {
     val slot:  *Slot = start_slot(engine, index, now);
     if (slot == nil) { ret NO_SLOT; }
     val memory: SlotMemory = slot.memory;
-    if (!parser.init_request(?slot.parser, memory.line, memory.line_capacity,
-        memory.storage, memory.storage_capacity, memory.fields, memory.field_capacity,
+    if (!parser.init_request(?slot.parser, memory.storage, memory.storage_capacity, memory.fields, memory.field_capacity,
         memory.trailers, memory.trailer_capacity, engine.configured.parser)) {
         reset_slot(engine, slot);
         engine.count = engine.count - 1;
@@ -818,8 +805,7 @@ pub fun enqueue_request(engine: *Engine, version: message.Version,
     val slot:  *Slot = start_slot(engine, index, now);
     if (slot == nil) { ret NO_SLOT; }
     val memory: SlotMemory = slot.memory;
-    if (!parser.init_response(?slot.parser, request_method.kind, memory.line, memory.line_capacity,
-        memory.storage, memory.storage_capacity, memory.fields, memory.field_capacity,
+    if (!parser.init_response(?slot.parser, request_method.kind, memory.storage, memory.storage_capacity, memory.fields, memory.field_capacity,
         memory.trailers, memory.trailer_capacity, engine.configured.parser)
         || !serializer.init_request(?slot.serializer, version, request_method, request_target,
         fields, trailers, memory.scratch, memory.scratch_capacity)) {
@@ -2695,7 +2681,7 @@ fun round16(bytes: usize) usize {
 # the exact set one live slot borrows at the test configuration
 #[testing]
 fun slot_set_bytes() usize {
-    ret round16(256) + round16(1024) + round16(8 * $size_of(field.Field))
+    ret round16(1024) + round16(8 * $size_of(field.Field))
         + round16(4 * $size_of(field.Field)) + round16(512);
 }
 
