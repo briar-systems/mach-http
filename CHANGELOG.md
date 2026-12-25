@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Field names and values are checked eight bytes at a time where the target loads a word at any address (#285). What is accepted does not change. An HTTP/1 serializer checks the fields it was given once less.
+
 ### Fixed
 
 - `h2` refuses a header block whose first table size update is above the smallest limit it was given (#273). Only a host that lowers `SETTINGS_HEADER_TABLE_SIZE` and raises it again on a live connection could meet one.

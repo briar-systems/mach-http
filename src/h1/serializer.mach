@@ -138,12 +138,9 @@ fun append_status(serializer: *Serializer, code: status.Status) bool {
 
 fun begin(serializer: *Serializer, scratch: *u8, scratch_capacity: usize,
     fields: *field.Fields, trailers: *field.Fields, plan: framing.Plan) bool {
-    if (serializer == nil || scratch == nil || scratch_capacity == 0 || fields == nil
-        || !field.validate(fields, fields.limits, false)) {
-        if (serializer != nil) {
-            serializer.phase = SERIALIZE_ERROR;
-            serializer.error = ERROR_INVALID_FIELDS;
-        }
+    if (scratch == nil || scratch_capacity == 0) {
+        serializer.phase = SERIALIZE_ERROR;
+        serializer.error = ERROR_INVALID_FIELDS;
         ret false;
     }
     serializer.scratch           = scratch;

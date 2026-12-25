@@ -1,3 +1,4 @@
+use std.system.capability;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
@@ -81,24 +82,69 @@ val NAME_BYTES: [4]u64 = [4]u64{0x03ff6cfa00000000, 0x57ffffffc7fffffe, 0, 0};
 # the bytes a value may hold: every one but the controls, tab excepted
 val VALUE_BYTES: [4]u64 = [4]u64{0xffffffff00000200, 0x7fffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff};
 
-fun holds(bytes: *[4]u64, text: view.View) bool {
+fun holds(bytes: *[4]u64, text: *u8, len: usize) bool {
     var i: usize = 0;
-    for (i < text.len) {
-        val c: u8 = text.data[i];
+    for (i < len) {
+        val c: u8 = text[i];
         if (((bytes[0][(c >> 6)::usize] >> (c & 63)) & 1) == 0) { ret false; }
         i = i + 1;
     }
     ret true;
 }
 
+val WORD: usize = 8;
+val LOWS: u64   = 0x0101010101010101;
+val HIGH: u64   = 0x8080808080808080;
+
+# whether eight bytes are all letters or hyphens, which most names are made of
+#[inline("always")]
+fun letters(word: u64) bool {
+    val folded: u64 = word | (LOWS * 0x20);
+    # with every byte below 128 no sum carries into the next, and the high bit of
+    # each says how it compares
+    val letter: u64 = (folded + LOWS * (0x80 - 'a'::u64)) & ~(folded + LOWS * (0x7f - 'z'::u64));
+    val other:  u64 = (word ^ (LOWS * '-'::u64)) + LOWS * 0x7f;
+    ret (word & HIGH) == 0 && ((letter | ~other) & HIGH) == HIGH;
+}
+
+# whether eight bytes are free of controls, the tab a value may hold included
+#[inline("always")]
+fun printed(word: u64) bool {
+    val delete:   u64 = word ^ (LOWS * 0x7f);
+    val controls: u64 = (word - LOWS * 0x20) & ~word;
+    ret ((controls | ((delete - LOWS) & ~delete)) & HIGH) == 0;
+}
+
+# whether every byte is one a name, or a value, may hold. eight are read at a time
+# where that is one load, and only a word its quick test cannot pass is looked up
+# byte by byte
+fun allowed($name: bool, text: *u8, len: usize) bool {
+    var bytes: *[4]u64 = ?VALUE_BYTES;
+    $if (name)                                      { bytes = ?NAME_BYTES; }
+    if (!capability.UNALIGNED_ACCESS || len < WORD) { ret holds(bytes, text, len); }
+
+    var at: usize = 0;
+    for (at < len) {
+        # the last word reaches back over bytes already seen, to end with the text
+        if (at > len - WORD) { at = len - WORD; }
+        val word:  u64  = ((?text[at])::*u64)[0];
+        var quick: bool = false;
+        $if (name)                                    { quick = letters(word); }
+        $or                                           { quick = printed(word); }
+        if (!quick && !holds(bytes, ?text[at], WORD)) { ret false; }
+        at = at + WORD;
+    }
+    ret true;
+}
+
 pub fun valid_name(name: view.View) bool {
     if (name.data == nil || name.len == 0) { ret false; }
-    ret holds(?NAME_BYTES, name);
+    ret allowed(true, name.data, name.len);
 }
 
 pub fun valid_value(value: view.View) bool {
     if (value.data == nil && value.len != 0) { ret false; }
-    ret holds(?VALUE_BYTES, value);
+    ret allowed(false, value.data, value.len);
 }
 
 pub fun limits(max_count: usize, max_bytes: usize, max_name_bytes: usize, max_value_bytes: usize) Limits {
@@ -237,6 +283,37 @@ test valid__every_byte_is_judged_by_the_grammar {
         if (valid_name(seen) != is_token_char(c::u8))               { ret 1; }
         if (valid_value(seen) != ((c >= 32 || c == 9) && c != 127)) { ret 2; }
         c = c + 1;
+    }
+
+    # every byte again at every place of every length two words can have, among
+    # letters and among bytes the quick tests do not pass
+    val fills: [3]u8 = [3]u8{'a', '-', '9'};
+    var fill:  usize = 0;
+    for (fill < 3) {
+        var long: [20]u8;
+        var at:   usize = 0;
+        for (at < 20) {
+            long[at] = fills[fill];
+            at       = at + 1;
+        }
+        var len: usize = 1;
+        for (len <= 20) {
+            at = 0;
+            for (at < len) {
+                c = 0;
+                for (c < 256) {
+                    long[at] = c::u8;
+                    val seen: view.View = view.view(?long[0], len);
+                    if (valid_name(seen) != is_token_char(c::u8))               { ret 4; }
+                    if (valid_value(seen) != ((c >= 32 || c == 9) && c != 127)) { ret 5; }
+                    c = c + 1;
+                }
+                long[at] = fills[fill];
+                at       = at + 1;
+            }
+            len = len + 1;
+        }
+        fill = fill + 1;
     }
     if (valid_name(view.view(?text[0], 0)) || !valid_value(view.view(nil, 0))) { ret 3; }
 }
