@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.30.2] - 2026-12-24
+
 ### Fixed
 
 - An `h1` server names 431 and not 400 for a request of more than `parser.max_headers` fields (#281). The parser reports it as `ERROR_HEADER_COUNT_LIMIT`, where it was `ERROR_INVALID_FIELD`.
