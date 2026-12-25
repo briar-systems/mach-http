@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `h3.connection.keep_data`, `arrived_data` and `read_data`, which the HTTP/2 engine already has. A host whose reader is slow keeps that stream's data and the engine goes on with the others, where it reported the same `EVENT_DATA` on every call until it was read. #303
+
 ## [0.32.2] - 2026-12-25
 
 ### Fixed
