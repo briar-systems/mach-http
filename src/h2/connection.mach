@@ -1892,11 +1892,11 @@ fun fail_connection(engine: *Engine, error: Error, h2_error: u32) Event {
         }
         # a peer that stopped reading will not read a goaway either
         if (error == ERROR_WRITE_TIMEOUT) { abort_output(engine); }
-        or (engine.preface_received && !engine.goaway_sent) {
+        or (may_speak(engine) && !engine.goaway_sent) {
             queue_goaway(engine, engine.last_remote_stream, h2_error);
         }
-        # a server writes nothing before the preface, and nothing is written once the scope ends
-        if (!engine.preface_received || !scope_active(engine.scope)) { drop_output(engine); }
+        # what may not be written is dropped, and nothing is written once the scope ends
+        if (!may_speak(engine) || !scope_active(engine.scope)) { drop_output(engine); }
         settle_payload(engine);
     }
     ret failure_event(engine);
@@ -2049,10 +2049,16 @@ fun write_open(engine: *Engine) bool {
         && engine.state != CLOSED && engine.state != CLOSING;
 }
 
+# a server holds its settings until the client's preface shows that it speaks HTTP/2,
+# unless it closes first: its goaway is then all the client will learn
+fun may_speak(engine: *Engine) bool {
+    ret engine.preface_received || engine.graceful;
+}
+
 # prepare_output has a frame to build
 fun frame_ready(engine: *Engine) bool {
     if (engine.role == CLIENT && engine.preface_offset < CLIENT_PREFACE_LENGTH) { ret true; }
-    ret engine.preface_received && (engine.control_count != 0 || engine.header_output_active
+    ret may_speak(engine) && (engine.control_count != 0 || engine.header_output_active
         || !list_empty(engine, LIST_RESET)
         || connection_window_owed(engine) || !list_empty(engine, LIST_WINDOW));
 }
@@ -2276,7 +2282,8 @@ fun handle_settings(engine: *Engine, header: frame.Header) Event {
         ret fail_connection(engine, ERROR_LIMIT, H2_ENHANCE_YOUR_CALM);
     }
     engine.peer_settings_received = true;
-    engine.state                  = OPEN;
+    # only the first ends the set-up, and none reopens a draining connection
+    if (engine.state == PREFACE) { engine.state = OPEN; }
     ret event(engine, EVENT_SETTINGS);
 }
 
@@ -3615,11 +3622,15 @@ pub fun tick(engine: *Engine, now: time.Instant) Event {
     ret event(engine, EVENT_NONE);
 }
 
+# begin this side's orderly close, whatever the peer has sent: nothing yet, or a
+# goaway of its own
+# ---
+# engine: the connection
+# ret:    false when it has begun before, or the connection has failed or closed
 pub fun begin_graceful(engine: *Engine) bool {
     if (engine == nil || !engine.initialized || engine.graceful
-        || engine.state != OPEN || !queue_goaway(engine, 0x7fffffff, H2_NO_ERROR)) {
-        ret false;
-    }
+        || (engine.state != PREFACE && engine.state != OPEN && engine.state != DRAINING)
+        || !queue_goaway(engine, 0x7fffffff, H2_NO_ERROR)) { ret false; }
     engine.graceful = true;
     engine.state    = DRAINING;
     ret true;
@@ -6721,6 +6732,52 @@ test close__failed_close_parses_no_leftover_input {
         || fixture.engine.h2_error != H2_PROTOCOL_ERROR
         || input_available(?fixture.engine) != 16 || pending_work(?fixture.engine)) { ret 4; }
     if (!closes(?fixture)) { ret 5; }
+    ret 0;
+}
+
+test close__graceful_after_the_peers_goaway {
+    var fixture: Fixture;
+    var goaway:  [8]u8;
+    if (!served_handshake(?fixture)
+        || receive_frame(?fixture, frame.FRAME_GOAWAY, 0, 0, ?goaway[0], 8).kind
+        != EVENT_GOAWAY || fixture.engine.state != DRAINING) { ret 1; }
+
+    if (progress_close(?fixture.engine) || !begin_graceful(?fixture.engine)
+        || begin_graceful(?fixture.engine) || !finish_graceful(?fixture.engine)) { ret 2; }
+    if (!goaway_written(?fixture, H2_NO_ERROR) || !drain_output(?fixture)
+        || !closes(?fixture)) { ret 3; }
+    ret 0;
+}
+
+# the server's settings are the first frame it sends, so they go before the goaway
+test close__graceful_before_the_preface {
+    var fixture: Fixture;
+    if (!make_fixture(?fixture, SERVER, test_config())
+        || submit_write(?fixture.engine, fixture.clock) || pending_work(?fixture.engine)) { ret 1; }
+
+    if (!begin_graceful(?fixture.engine) || !pending_work(?fixture.engine)
+        || !submit_write(?fixture.engine, fixture.clock)
+        || fixture.io.write_buffer[3] != frame.FRAME_SETTINGS) { ret 2; }
+    var written: transport.Completion = transport.completed(fixture.io.write_token,
+        transport.WRITE, fixture.io.write_length);
+    if (complete_io(?fixture.engine, ?written, fixture.clock).kind == EVENT_ERROR) { ret 3; }
+    if (!finish_graceful(?fixture.engine) || !goaway_written(?fixture, H2_NO_ERROR)
+        || !drain_output(?fixture) || !closes(?fixture)) { ret 4; }
+    ret 0;
+}
+
+test close__settings_do_not_reopen_a_draining_connection {
+    var fixture: Fixture;
+    if (!served_handshake(?fixture) || !begin_graceful(?fixture.engine)
+        || receive_frame(?fixture, frame.FRAME_SETTINGS, 0, 0, nil, 0).kind
+        != EVENT_SETTINGS || fixture.engine.state != DRAINING) { ret 1; }
+
+    # nor does the first one, when the close began before it
+    var early: Fixture;
+    if (!make_fixture(?early, SERVER, test_config()) || !begin_graceful(?early.engine)
+        || server_handshake(?early).kind != EVENT_SETTINGS
+        || early.engine.state != DRAINING) { ret 2; }
+    if (!finish_graceful(?early.engine) || !drain_output(?early) || !closes(?early)) { ret 3; }
     ret 0;
 }
 
