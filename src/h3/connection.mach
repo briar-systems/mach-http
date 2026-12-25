@@ -2101,7 +2101,7 @@ fun apply_peer_settings[T](engine: *Engine[T], stream: *Stream) Event {
     }
     engine.peer                   = peer;
     engine.peer_settings_received = true;
-    if (engine.local_settings_sent) { engine.state = OPEN; }
+    settle_setup[T](engine);
     # decoder instructions that arrived before SETTINGS can now be applied
     if (engine.peer_decoder != nil) {
         wake_stream[T](engine, engine.peer_decoder);
@@ -2173,6 +2173,12 @@ fun write_queue[T](engine: *Engine[T], local: *LocalStream,
     ret base_event[T](engine, EVENT_NONE);
 }
 
+# the connection is open once both sides' settings have gone, unless it drains already
+fun settle_setup[T](engine: *Engine[T]) {
+    if (engine.state == STARTING && engine.local_settings_sent
+        && engine.peer_settings_received) { engine.state = OPEN; }
+}
+
 fun progress_critical_output[T](engine: *Engine[T]) Event {
     var result: Event = open_critical[T](engine, ?engine.local_control);
     if (result.kind != EVENT_NONE) { ret result; }
@@ -2184,7 +2190,7 @@ fun progress_critical_output[T](engine: *Engine[T]) Event {
     if (result.kind != EVENT_NONE) { ret result; }
     if (engine.control.count == 0 && !engine.local_settings_sent) {
         engine.local_settings_sent = true;
-        if (engine.peer_settings_received) { engine.state = OPEN; }
+        settle_setup[T](engine);
     }
     result = write_queue[T](engine, ?engine.local_encoder, ?engine.encoder);
     if (result.kind != EVENT_NONE) { ret result; }
@@ -3714,9 +3720,17 @@ fun queue_goaway[T](engine: *Engine[T], id: u64) bool {
     ret true;
 }
 
+# begin this side's orderly close, whatever the peer has sent: nothing yet, or a
+# goaway of its own. the goaway follows the settings on the control stream
+# ---
+# T:      the transport's context type
+# engine: the connection
+# ret:    false when it has begun before, or the connection has failed or closed
 pub fun begin_graceful[T](engine: *Engine[T]) bool {
-    if (engine == nil || !engine.initialized || engine.state != OPEN
-        || engine.graceful || !engine.local_settings_sent) { ret false; }
+    if (engine == nil || !engine.initialized || engine.graceful
+        || (engine.state != STARTING && engine.state != OPEN && engine.state != DRAINING)) {
+        ret false;
+    }
     var id: u64 = 0;
     if (engine.role == SERVER)        { id = MAX_REQUEST_ID; }
     if (!queue_goaway[T](engine, id)) { ret false; }
@@ -5118,6 +5132,53 @@ test goaway__graceful_drains_admitted_work {
         || !release_stream[TestTransport](?fixture.engine, 0, request.generation)
         || !progress_close[TestTransport](?fixture.engine) || fixture.engine.state != CLOSED
         || fixture.io.close_calls != 1 || fixture.io.close_code != H3_NO_ERROR) { ret 5; }
+    ret 0;
+}
+
+# drive a close begun by this side until the transport is asked for it
+#[testing]
+fun closes_gracefully(fixture: *Fixture) bool {
+    if (!begin_graceful[TestTransport](?fixture.engine)
+        || begin_graceful[TestTransport](?fixture.engine)
+        || !finish_graceful[TestTransport](?fixture.engine)) { ret false; }
+    var i: usize = 0;
+    for (i < 64 && !progress_close[TestTransport](?fixture.engine)) {
+        process[TestTransport](?fixture.engine);
+        i = i + 1;
+    }
+    ret fixture.engine.state == CLOSED && fixture.io.close_calls == 1
+        && fixture.io.close_code == H3_NO_ERROR;
+}
+
+test goaway__graceful_after_the_peers_own {
+    var fixture: Fixture;
+    if (!make_fixture(?fixture, SERVER, test_config())
+        || server_handshake(?fixture).kind != EVENT_SETTINGS) { ret 1; }
+    val control_stream: *Stream = stream_for[TestTransport](?fixture.engine, 2);
+    if (control_stream == nil) { ret 2; }
+    val control: *TestWire = test_wire(?fixture.io, control_stream.transport_stream);
+    var goaway:  [3]u8;
+    goaway[0] = frame.FRAME_GOAWAY::u8;
+    goaway[1] = 1;
+    goaway[2] = 0;
+    wire_feed(?fixture.io, control, ?goaway[0], 3, false);
+    if (drive(?fixture, EVENT_GOAWAY, 32).kind != EVENT_GOAWAY
+        || fixture.engine.state != DRAINING) { ret 3; }
+    if (!closes_gracefully(?fixture)) { ret 4; }
+    ret 0;
+}
+
+test goaway__graceful_before_the_peers_settings {
+    var fixture: Fixture;
+    if (!make_fixture(?fixture, SERVER, test_config())
+        || fixture.engine.state != STARTING || !closes_gracefully(?fixture)) { ret 1; }
+
+    # settings that arrive later do not reopen the connection
+    var late: Fixture;
+    if (!make_fixture(?late, SERVER, test_config())
+        || !begin_graceful[TestTransport](?late.engine)
+        || server_handshake(?late).kind != EVENT_SETTINGS
+        || late.engine.state != DRAINING) { ret 2; }
     ret 0;
 }
 

@@ -487,7 +487,9 @@ and the record is free again when the reset is framed. Partial writes retain the
 buffer until the matching transport completion. Stale or mismatched completion
 tokens fail the connection.
 
-`begin_graceful` queues the first GOAWAY with the maximum stream ID.
+`begin_graceful` queues the first GOAWAY with the maximum stream ID. A host may call it
+at any time before the connection has failed or closed, also when the peer has sent a
+GOAWAY of its own or has not sent its preface yet.
 `finish_graceful` queues the final GOAWAY with the highest admitted remote stream.
 Existing streams may finish between those frames. `progress_close` submits the
 physical close only after the final GOAWAY, all admitted streams, all header
@@ -495,5 +497,5 @@ continuations, and all queued output have settled. Protocol failure instead flus
 one error GOAWAY when possible, cancels every bound exchange, and closes after that
 output completes. Output that can never be written is dropped at the failure, so
 the close is not held for it: a server that has not received the client preface
-writes nothing, and nothing is written once the connection scope has ended, for
+writes nothing unless it has begun a graceful close, and nothing is written once the connection scope has ended, for
 example after the host cancels it.

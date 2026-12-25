@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `begin_graceful` works at any time before an HTTP/2 or HTTP/3 connection has failed or closed. It was refused once the peer had sent a GOAWAY, and before the peer had sent its preface or settings, which left a host no orderly way to close. A server that closes before the preface now sends its settings and its GOAWAY. #319
+- A SETTINGS frame no longer moves a draining connection back to `OPEN`. #319
+
 ### Changed
 
 - `http.server` reads its time from `std.chrono.monotonic`, so a test that stops that clock holds the server's deadlines and decides when they pass. Needs std 11.11. #217
