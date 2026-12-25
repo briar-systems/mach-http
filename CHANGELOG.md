@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.33.1] - 2026-12-25
+
 ### Fixed
 
 - `begin_graceful` works at any time before an HTTP/2 or HTTP/3 connection has failed or closed. It was refused once the peer had sent a GOAWAY, and before the peer had sent its preface or settings, which left a host no orderly way to close. A server that closes before the preface now sends its settings and its GOAWAY. #319
