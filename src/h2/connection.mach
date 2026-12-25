@@ -189,6 +189,10 @@ pub rec Settings {
 # every stream record and buffer but the refused-stream set is borrowed from the
 # connection's std.memory.buffers account
 # ---
+# hpack:               the bounds of the header blocks received, and of those sent
+# outbound_hpack:      the bounds of the ones sent where they are others. all zero
+#                      for none. the dynamic table of either side is as large as
+#                      `hpack` says
 # write_bytes:         the write buffer, held while a frame is staged or in flight.
 #                      it takes as many frames as fit
 # batch_bytes:         what the write buffer grows to where the account has it, when
@@ -216,6 +220,7 @@ pub rec Settings {
 pub rec Config {
     local:                   Settings;
     hpack:                   hpack.Limits;
+    outbound_hpack:          hpack.Limits;
     max_streams:             usize;
     max_frame_payload:       usize;
     connection_window_size:  u32;
@@ -509,6 +514,7 @@ pub fun config_default() Config {
     ret Config{
         local:                   settings_default(),
         hpack:                   hpack.limits_default(),
+        outbound_hpack:          hpack.Limits{},
         max_streams:             100,
         max_frame_payload:       frame.DEFAULT_MAX_FRAME_SIZE::usize,
         connection_window_size:  1048576,
@@ -550,6 +556,14 @@ fun first_streams(configured: Config) usize {
     ret configured.initial_streams;
 }
 
+# the bounds of the header blocks sent
+fun outbound_limits(configured: Config) hpack.Limits {
+    var limits: hpack.Limits = configured.outbound_hpack;
+    if (limits.max_encoded_block_bytes == 0) { ret configured.hpack; }
+    limits.max_dynamic_table_bytes = configured.hpack.max_dynamic_table_bytes;
+    ret limits;
+}
+
 # the room a stream's decoder has at first, as limits
 fun first_room(configured: Config) hpack.Limits {
     var room:  hpack.Limits = configured.hpack;
@@ -570,7 +584,11 @@ fun widens(configured: Config) bool {
 }
 
 fun config_valid(configured: Config) bool {
-    ret settings_valid(configured.local) && configured.max_streams != 0
+    val outbound: hpack.Limits = outbound_limits(configured);
+    ret outbound.max_header_list_bytes != 0 && outbound.max_header_count != 0
+        && outbound.max_string_bytes != 0
+        && outbound.max_header_count <= (-1)::usize / $size_of(hpack.Entry)
+        && settings_valid(configured.local) && configured.max_streams != 0
         && configured.initial_streams != 0
         && configured.max_streams <= records.limit(first_streams(configured))
         && configured.max_streams < (-1)::usize / 4
@@ -814,10 +832,11 @@ fun settle_payload(engine: *Engine) {
 # the encoder output and its pending entries, all or nothing, for one encode
 fun acquire_encoder(engine: *Engine) bool {
     if (engine.header_output_held) { ret true; }
+    val limits:   hpack.Limits       = outbound_limits(engine.configured);
     var requests: [2]buffers.Request = [2]buffers.Request{
-        buffer_request(engine.configured.hpack.max_encoded_block_bytes, 0,
+        buffer_request(limits.max_encoded_block_bytes, 0,
             engine.configured.connection_lane),
-        buffer_request(engine.configured.hpack.max_header_count * $size_of(hpack.Entry), 0,
+        buffer_request(limits.max_header_count * $size_of(hpack.Entry), 0,
             engine.configured.connection_lane),
     };
     val got: buffers.Acquired = buffers.source_acquire_n(engine.source, engine.account,
@@ -825,9 +844,9 @@ fun acquire_encoder(engine: *Engine) bool {
     if (!transient_granted(engine, got)) { ret false; }
     engine.header_output_held       = true;
     engine.header_output            = engine.encode_chunks[0].data;
-    engine.header_output_capacity   = engine.configured.hpack.max_encoded_block_bytes;
+    engine.header_output_capacity   = limits.max_encoded_block_bytes;
     engine.encoder_pending          = engine.encode_chunks[1].data::*hpack.Entry;
-    engine.encoder_pending_capacity = engine.configured.hpack.max_header_count;
+    engine.encoder_pending_capacity = limits.max_header_count;
     ret true;
 }
 
@@ -894,12 +913,13 @@ pub fun wide_footprint(source: *buffers.Source, configured: Config) usize {
 
 # the most bytes `source` charges a connection on `connection_lane` at once:
 # every stream record with its index, a batch of output, a payload buffer, one
-# header block being encoded, and one being decoded that outgrew its stream's room. a lane with this budget only ever waits for the
-# pool. 0 for a config or source the buffers cannot come from
+# header block being encoded, and one being decoded that outgrew its stream's
+# room. a lane with this budget only ever waits for the pool. 0 for a config or source the buffers cannot come from
 pub fun connection_footprint(source: *buffers.Source, configured: Config) usize {
     if (source == nil || !config_valid(configured)) { ret 0; }
-    val lane:  u8 = configured.connection_lane;
-    var shape: records.Records;
+    val outbound: hpack.Limits = outbound_limits(configured);
+    val lane:     u8           = configured.connection_lane;
+    var shape:    records.Records;
     if (!records.make(?shape, $size_of(Stream), first_streams(configured))) { ret 0; }
     var none:  buffers.Chunk;
     var total: usize = 0;
@@ -916,9 +936,9 @@ pub fun connection_footprint(source: *buffers.Source, configured: Config) usize 
         && !measured(source, buffer_request(index_bytes(index_size(old)), 0, lane), ?total))
         || !measured(source, buffer_request(largest_write(configured), 0, lane), ?total)
         || !measured(source, buffer_request(configured.frame_payload_bytes, 0, lane), ?total)
-        || !measured(source, buffer_request(configured.hpack.max_encoded_block_bytes, 0, lane),
+        || !measured(source, buffer_request(outbound.max_encoded_block_bytes, 0, lane),
         ?total)
-        || !measured(source, buffer_request(configured.hpack.max_header_count
+        || !measured(source, buffer_request(outbound.max_header_count
         * $size_of(hpack.Entry), 0, lane), ?total)) { ret 0; }
     if (widens(configured)) {
         var requests: [2]buffers.Request;
@@ -3395,7 +3415,7 @@ fun encoder_start(engine: *Engine) bool {
     if (!acquire_encoder(engine)) { ret false; }
     var encoder: hpack.Encoder;
     engine.encoder = encoder;
-    var limits: hpack.Limits = engine.configured.hpack;
+    var limits: hpack.Limits = outbound_limits(engine.configured);
     if (engine.peer.max_header_list_size != 0xffffffff
         && limits.max_header_list_bytes > engine.peer.max_header_list_size::usize) {
         limits.max_header_list_bytes = engine.peer.max_header_list_size::usize;
@@ -3466,7 +3486,7 @@ pub fun send_headers(engine: *Engine, id: u32, items: *field.Field,
     }
     val kind:    u8    = outbound_header_kind(engine, stream, items, count);
     var checked: HeaderBlock;
-    var maximum: usize = engine.configured.hpack.max_header_list_bytes;
+    var maximum: usize = outbound_limits(engine.configured).max_header_list_bytes;
     if (engine.peer.max_header_list_size != 0xffffffff
         && maximum > engine.peer.max_header_list_size::usize) {
         maximum = engine.peer.max_header_list_size::usize;
@@ -3539,7 +3559,7 @@ pub fun send_push_promise(engine: *Engine, parent_id: u32, promised_id: u32,
     val parent:   *Stream = stream_for(engine, parent_id);
     val promised: *Stream = stream_for(engine, promised_id);
     var checked:  HeaderBlock;
-    var maximum:  usize   = engine.configured.hpack.max_header_list_bytes;
+    var maximum:  usize   = outbound_limits(engine.configured).max_header_list_bytes;
     if (engine.peer.max_header_list_size != 0xffffffff
         && maximum > engine.peer.max_header_list_size::usize) {
         maximum = engine.peer.max_header_list_size::usize;
@@ -6009,6 +6029,40 @@ test memory__connection_footprint_covers_peak {
     }
     # less the old index, which the last step returned
     if (old == 0 || fixture.account.used[1] != footprint - old) { ret 5; }
+    ret 0;
+}
+
+test outbound_hpack__bounds_only_what_is_sent {
+    var fixture:    Fixture;
+    var configured: Config = wide_config();
+    configured.outbound_hpack = hpack.Limits{max_header_list_bytes: 1024, max_header_count: 4,
+        max_string_bytes: 1024, max_encoded_block_bytes: 1024};
+    if (connection_footprint(nil, configured) != 0 || !make_fixture(?fixture, SERVER, configured)
+        || server_handshake(?fixture).kind != EVENT_SETTINGS
+        || !drain_output(?fixture)) { ret 1; }
+    if (connection_footprint(?fixture.source, configured)
+        >= connection_footprint(?fixture.source, wide_config())) { ret 2; }
+
+    # a head past them is received, and one past them is not sent
+    val request: Event = receive_request(?fixture, 1, 0, 9000);
+    var storage: ExchangeMemory;
+    if (request.kind != EVENT_REQUEST_HEADERS
+        || !make_exchange(?storage, request.generation, 1)
+        || !bind_exchange(?fixture.engine, 1, ?storage.exchange)
+        || !release_event(?fixture.engine, 1, request.generation)) { ret 3; }
+    var value:  [2000]u8;
+    var answer: [2]field.Field;
+    memory.raw_fill(?value[0], 'v', 2000);
+    answer[0] = field.Field{name: view.view(":status", 7), value: view.view("200", 3)};
+    answer[1] = field.Field{name: view.view("x", 1), value: view.view(?value[0], 2000)};
+    if (send_headers(?fixture.engine, 1, ?answer[0], 2, true, true).status != OFFER_ERROR
+        || send_headers(?fixture.engine, 1, ?answer[0], 1, true, true).status != OFFER_OUTPUT) {
+        ret 4;
+    }
+
+    # what is left out of them is refused
+    configured.outbound_hpack.max_string_bytes = 0;
+    if (connection_footprint(?fixture.source, configured) != 0) { ret 5; }
     ret 0;
 }
 
