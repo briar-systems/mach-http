@@ -98,7 +98,8 @@ token.
 
 Server slots are allocated in wire order. Parsed message views remain stable until
 their slot is released or abandoned. A body event borrows the current input until
-`consume_body`, a disposition change, or teardown abandonment.
+`consume_body`, a disposition change, or teardown abandonment, and `oldest_body` finds
+what is left of it.
 
 `BODY_DRAIN` reads and drops a request's body, up to `max_drain_bytes`. Past that the
 engine gives the body up as for `BODY_REJECT`: it reports `EVENT_REQUEST_COMPLETE`, or

@@ -368,7 +368,8 @@ The engine reads nothing more while a DATA event is held. A host whose service
 is not ready for the bytes calls `keep_data`, which moves them into a buffer of
 their stream, and the engine reads on for the other streams. `read_data` copies
 out what a stream has received, kept bytes first, `arrived_data` counts it, and
-`skip_data` drops it. A stream never keeps more than its window, and releasing it
+`skip_data` drops it. `oldest_data` names the first run of those bytes in place, for a
+host that lends them out and tells `consume_data` afterwards how many were read. A stream never keeps more than its window, and releasing it
 gives the connection's window back what nobody read, a held DATA event with it. Where the account has no
 room, `keep_data` answers false and the rest of the event stays held.
 

@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- `h1.connection.oldest_body`, `h2.connection.oldest_data` and `h3.connection.oldest_data` name the oldest bytes an engine holds for a stream without copying them, for a host that lends them to a reader. #311
+
+### Changed
+
+- `h2.connection.consume_data` takes the oldest bytes a stream has received, kept ones first, where it refused a stream that had kept any. #311
+
 ## [0.32.4] - 2026-12-25
 
 ### Added
