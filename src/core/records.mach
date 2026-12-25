@@ -127,7 +127,7 @@ pub fun destroy(records: *Records, source: *buffers.Source, account: *buffers.Ac
 }
 
 #[testing]
-fun test_pool(pool: *buffers.Pool, backing: *allocator.Allocator, budget: usize) bool {
+pub fun test_pool(pool: *buffers.Pool, backing: *allocator.Allocator, budget: usize) bool {
     val made: err[allocator.Error] = page.make(backing);
     if (sel made.err) { ret false; }
     var config: buffers.Config;
@@ -145,7 +145,7 @@ fun opened(reason: buffers.Reason) bool {
 }
 
 #[testing]
-fun closed(pool: *buffers.Pool) bool {
+pub fun closed(pool: *buffers.Pool) bool {
     val released: err[allocator.Error] = buffers.dnit(pool);
     ret sel released.ok;
 }

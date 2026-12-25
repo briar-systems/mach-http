@@ -28,11 +28,11 @@ Everything else is borrowed from the account. `Config` sizes it:
 | frame payload | `frame_payload_bytes` | while a frame's payload is copied, and until a DATA event it backs is consumed | `connection_lane` |
 | encoder output | what the block takes, up to `max_encoded_block_bytes` of `Config.outbound_hpack`, or `Config.hpack` where that is zero | from `send_headers` or `send_push_promise` until the block's last frame is staged | `connection_lane` |
 
-`init` takes the first record chunk and its index. A refusal there fails `init`. At
-`config_default` an idle engine holds 2,880 bytes on x86_64: four 656-byte records
-and a 16-entry index. Records live in `http.core.records` chunks, so a record never
-moves once handed out. When the table grows, the index is rebuilt at the new size.
-The table never shrinks while the connection lives.
+`init` takes the first record chunk and its index, which is all an idle engine holds.
+A refusal there fails `init`. Records live in an `http.core.streams` table, so a record
+never moves once handed out. When the table grows, it takes an index of the new size.
+The table never shrinks while the connection lives. The engine's own reserve stream is
+found through the same index, so an engine stays in place from `init` to `destroy`.
 
 `stream_requests(configured, out)` writes the `STREAM_BUFFERS` requests a stream's
 decoder set is acquired with, the same table `acquire_stream_memory` reads.
@@ -106,16 +106,12 @@ the required table-size update.
 
 Every per-event path costs O(changed streams), not O(capacity).
 
-- **Index.** The index is open-addressed with linear probing on a `fmix64` hash of
-  the stream ID. Each stream records its index position, so removal is O(1) and
-  leaves a tombstone. When tombstones pass `index_capacity / 4`, the index is
-  rebuilt in place from the live slots. A rebuild needs more than
-  `index_capacity / 4` removals since the last one, so its cost is amortized O(1)
-  per removal. Live entries fill at most half the index and tombstones at most a
-  quarter, so every probe sequence reaches an empty entry.
-- **Free list.** Free slots form an intrusive list, extended whenever the table
-  grows. Allocation and `release_stream` are O(1), apart from a growth step. A
-  released slot is reused first. Every allocation takes a fresh generation.
+- **Index.** `http.core.streams` finds a stream by its ID, in O(1) expected. The index
+  is open-addressed and at most half full. A removal moves up what probed past it, so
+  it leaves nothing behind and the index is never rebuilt but to grow.
+- **Free list.** Free records form a list, extended whenever the table grows.
+  Allocation and `release_stream` are O(1), apart from a growth step. A released
+  record is reused first. Every allocation takes a fresh generation.
 - **Stream memory.** A stream that decodes header blocks takes its decoder set when
   it is allocated and returns it at `release_stream`. A pushed stream reserved
   locally decodes nothing and takes none.
@@ -139,7 +135,7 @@ can change membership ends in one refresh of every predicate.
 
 | Set | Member when | Consumed by |
 | --- | --- | --- |
-| ready queue (FIFO) | `retry_pending` is set by GOAWAY | `process` |
+| retry list (FIFO) | `retry_pending` is set by GOAWAY | `process` |
 | window list (FIFO) | the stream is open and owes a WINDOW_UPDATE | output preparation and write completion |
 | writable set | writable, headers sent, positive send window, sendable state | `writable_stream` |
 | ending list | its last frame is staged or in flight | write completion |
@@ -147,19 +143,16 @@ can change membership ends in one refresh of every predicate.
 | request list (by deadline) | the peer still owes its half: open, half closed locally, or reserved by a push, and for a local stream its headers are sent | `tick`, `next_deadline` |
 | stall list (by deadline) | writable with headers sent, in a sendable state, and a send window at or below zero | `tick`, `next_deadline` |
 
-`Engine.slot_visits` counts the stream records the engine inspects. It is a
-diagnostic for tests and does not count O(1) link fixes on neighbouring slots.
-`Engine.index_rebuilds` counts index rebuilds.
+`Engine.stream_visits` counts the stream records the engine inspects. It is a
+diagnostic for tests and does not count O(1) link fixes on neighbouring records.
 
 ## Processing and the host loop
 
-`process` returns one event per call. Each call services at most 64 units of
-work. A unit is one ready-queue entry, or one inbound frame that produced no
-event. When the budget runs out and work remains, `process` returns
-`EVENT_PENDING`: progress was made and the host should call `process` again.
-`EVENT_PENDING` takes precedence over `EVENT_NEED_READ`. A ready-queue entry that
-still has work after its unit is serviced goes back to the tail of the queue, so
-streams take turns.
+`process` returns one event per call. A stream that GOAWAY gave back to the host is
+reported first. Each call handles at most 64 inbound frames that produce no event.
+When that budget runs out and input remains, `process` returns `EVENT_PENDING`:
+progress was made and the host should call `process` again. `EVENT_PENDING` takes
+precedence over `EVENT_NEED_READ`.
 
 `EVENT_NEED_READ` means that nothing remains without new input. The engine never
 returns `EVENT_NONE` from `process` with work still queued. `EVENT_BLOCKED` means
@@ -328,8 +321,8 @@ A GOAWAY retry detaches the exchange intact, so it carries no closure.
 
 | Path | Cost |
 | --- | --- |
-| stream lookup, allocation, release | O(1) expected, amortized for rebuilds |
-| `process`, per call | O(1) ready-queue work plus O(bytes parsed), capped at 64 units |
+| stream lookup, allocation, release | O(1) expected |
+| `process`, per call | O(bytes parsed), capped at 64 frames |
 | window flush, per output or completion | O(1) |
 | `writable_stream` | O(writable set) |
 | `tick` | O(1) for deadlines, then O(open exchange-bound streams) |
@@ -344,8 +337,8 @@ These passes still cover the whole table. None of them runs on a routine path:
 - a received GOAWAY, once per GOAWAY
 - a peer SETTINGS change to `INITIAL_WINDOW_SIZE`, once per such frame
 - the acknowledgement of a local SETTINGS frame, once per `send_settings`
-- `init`, which also clears the index
-- table growth, which rebuilds the index once per doubling of the table
+- `init`
+- table growth, which fills a larger index once per doubling of the table
 
 ## Preface and settings
 
