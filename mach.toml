@@ -57,8 +57,8 @@ need = []
 
 [dep.std]
 git = "https://github.com/briar-systems/mach-std"
-version = "^11.0.0"
-pin = "e0f0c11ebc45d0d873631be79ccfefc2a09d21bf"
+version = "^11.11.0"
+pin = "a779e15624c8a6f25a2414ef75fb8cad94a768dd"
 
 [dep.encoding]
 git = "https://github.com/briar-systems/mach-encoding"
