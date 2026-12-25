@@ -550,7 +550,7 @@ fun headers_complete(parser: *Parser) bool {
         parser.parsed.plan = framing.request(parser.parsed.version, ?parser.parsed.fields);
     }
     or {
-        parser.parsed.plan = framing.response(parser.parsed.version, parser.parsed.status,
+        parser.parsed.plan = framing.received_response(parser.parsed.version, parser.parsed.status,
             parser.response_request_method, ?parser.parsed.fields);
     }
     if (parser.parsed.plan.error != framing.FRAME_OK) {
@@ -1187,5 +1187,26 @@ test feed__http10_close_bodies_and_bodyless_responses_end_exactly {
     val complete: Feed = feed(?parser, ?empty_wire[empty_head.consumed],
         str_len(empty_wire) - empty_head.consumed);
     if (complete.status != PARSE_MESSAGE || complete.consumed != 0) { ret 6; }
+    ret 0;
+}
+
+test feed__a_tunnel_begins_behind_its_head_whatever_that_says_of_a_body {
+    var parser:   Parser;
+    var storage:  [32768]u8;
+    var fields:   [100]field.Field;
+    var trailers: [32]field.Field;
+    if (!init_response(?parser, method.CONNECT, ?storage[0], 32768,
+        ?fields[0], 100, ?trailers[0], 32, limits_default())) { ret 1; }
+    val opened: str  = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\nbytes";
+    val head:   Feed = feed(?parser, opened, str_len(opened));
+    if (head.status != PARSE_HEADERS || parser.parsed.plan.mode != framing.FRAME_TUNNEL) { ret 2; }
+    val rest: Feed = feed(?parser, ?opened[head.consumed], str_len(opened) - head.consumed);
+    if (rest.status != PARSE_MESSAGE || rest.consumed != 0) { ret 3; }
+
+    # one that is refused has a body as any other
+    if (!reset(?parser)) { ret 4; }
+    val refused: str = "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 5\r\n\r\nbytes";
+    if (feed(?parser, refused, str_len(refused)).status != PARSE_HEADERS
+        || parser.parsed.plan.mode != framing.FRAME_LENGTH) { ret 5; }
     ret 0;
 }
