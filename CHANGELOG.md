@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.30.0] - 2026-12-24
+
 ### Added
 
 - `report_oversized` in the `h2` and `h3` server configs reports a request whose head is past the limits as `EVENT_REQUEST_OVERSIZED`, so a host can answer 431 (#271). It is off by default, and the engine then resets the stream.
