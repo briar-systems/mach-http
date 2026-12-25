@@ -341,8 +341,8 @@ Reset or local cancellation of a blocked stream releases its QPACK slot and queu
 Stream Cancellation. Insert Count Increment feedback is aggregated when the decoder
 queue is temporarily full.
 
-DATA events borrow the stream read buffer. `consume_data` may release a prefix and
-returns matching QUIC credit. No new read can overwrite that buffer until the event
+DATA events borrow the stream read buffer, where `oldest_data` finds what is still
+unread. `consume_data` may release a prefix and returns matching QUIC credit. No new read can overwrite that buffer until the event
 is fully consumed. Header events are held until `release_event`. The fields of a request
 or response head stay where they were decoded until `release_stream`, and those of any
 other section until its event is released. Trailers get fields and strings of their own:

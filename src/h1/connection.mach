@@ -1507,6 +1507,16 @@ pub fun process(engine: *Engine, now: time.Instant) Event {
     ret empty_event(engine, EVENT_NONE);
 }
 
+# the bytes a message's body has received that the host has not read, borrowed in
+# place until `consume_body` takes them or the slot's disposition changes
+# ---
+# index: the message's slot
+# ret:   where they are and how many, empty when none are held
+pub fun oldest_body(engine: *Engine, index: usize) view.View {
+    if (!slot_live(engine, index) || engine.held_slot != index) { ret view.view(nil, 0); }
+    ret view.view(engine.held_body, engine.held_length);
+}
+
 pub fun consume_body(engine: *Engine, index: usize, count: usize) bool {
     if (!slot_live(engine, index) || engine.held_slot != index || count > engine.held_length) {
         ret false;

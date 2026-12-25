@@ -3773,6 +3773,17 @@ pub fun arrived_data[T](engine: *Engine[T], id: u64) usize {
     ret stream.held_length;
 }
 
+# the bytes `arrived_data` counts, borrowed in place until `consume_data` takes them
+# or the stream ends
+# ---
+# id:  the stream
+# ret: where they are and how many, empty when none are held
+pub fun oldest_data[T](engine: *Engine[T], id: u64) view.View {
+    val count: usize = arrived_data[T](engine, id);
+    if (count == 0) { ret view.view(nil, 0); }
+    ret view.view(stream_for[T](engine, id).held_data, count);
+}
+
 # copies out the oldest of a stream's held DATA event, and takes it as read
 # ---
 # output:   where it goes
@@ -7089,6 +7100,9 @@ test data__kept_while_others_go_on {
         || drive(?fixture, EVENT_DATA, 32).data_length != 3
         || !keep_data[TestTransport](?fixture.engine, 0)
         || arrived_data[TestTransport](?fixture.engine, 0) != 3) { ret 3; }
+    val oldest: view.View = oldest_data[TestTransport](?fixture.engine, 0);
+    if (oldest.len != 3 || oldest.data[0] != 'a'
+        || oldest_data[TestTransport](?fixture.engine, 4).len != 0) { ret 9; }
     var turn: usize = 0;
     for (turn < 8) {
         if (process[TestTransport](?fixture.engine).kind != EVENT_NONE) { ret 4; }

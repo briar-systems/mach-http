@@ -3188,14 +3188,41 @@ fun advance_held(engine: *Engine, count: usize) {
     settle_payload(engine);
 }
 
-# takes `count` bytes of the held DATA event as read. refused while the stream
-# has kept data, which came before them
-pub fun consume_data(engine: *Engine, id: u32, count: usize) bool {
-    if (!holds_data(engine, id) || count == 0 || count > engine.held_length) { ret false; }
+# the oldest bytes a stream has received that the host has not read, borrowed in
+# place until the engine is next asked for anything but another stream's data.
+# more may have arrived behind them, which `arrived_data` counts
+# ---
+# ret: where they are and how many, empty when none have arrived
+pub fun oldest_data(engine: *Engine, id: u32) view.View {
+    if (engine == nil || !engine.initialized) { ret view.view(nil, 0); }
     val stream: *Stream = stream_for(engine, id);
-    if (stream == nil || stream.kept_length != 0
-        || !account_consumed(engine, stream, count)) { ret false; }
-    advance_held(engine, count);
+    if (stream == nil) { ret view.view(nil, 0); }
+    val kept: *Kept = stream.kept_first;
+    if (kept != nil)             { ret view.view(?kept_bytes(kept)[kept.start], kept.end - kept.start); }
+    if (!holds_data(engine, id)) { ret view.view(nil, 0); }
+    ret view.view(engine.held_data, engine.held_length);
+}
+
+# takes the oldest bytes a stream has received as read, kept ones first
+# ---
+# count: how many, no more than `arrived_data` counts
+# ret:   false when that many have not arrived, and then none are taken
+pub fun consume_data(engine: *Engine, id: u32, count: usize) bool {
+    if (count == 0 || count > arrived_data(engine, id)) { ret false; }
+    val stream: *Stream = stream_for(engine, id);
+    if (!account_consumed(engine, stream, count)) { ret false; }
+
+    var left: usize = count;
+    for (left != 0 && stream.kept_first != nil) {
+        val kept:  *Kept = stream.kept_first;
+        var taken: usize = kept.end - kept.start;
+        if (taken > left) { taken = left; }
+        kept.start         = kept.start + taken;
+        stream.kept_length = stream.kept_length - taken;
+        left               = left - taken;
+        if (kept.start == kept.end) { release_kept(engine, stream); }
+    }
+    if (left != 0) { advance_held(engine, left); }
     ret true;
 }
 
@@ -3237,29 +3264,18 @@ pub fun arrived_data(engine: *Engine, id: u32) usize {
 # capacity: the room there
 # ret:      how many were copied, zero when none have arrived
 pub fun read_data(engine: *Engine, id: u32, output: *u8, capacity: usize) usize {
-    if (engine == nil || !engine.initialized || output == nil) { ret 0; }
-    val stream: *Stream = stream_for(engine, id);
-    if (stream == nil) { ret 0; }
+    if (output == nil) { ret 0; }
     var total: usize = 0;
-    for (total < capacity && stream.kept_first != nil) {
-        val kept:  *Kept = stream.kept_first;
-        var count: usize = kept.end - kept.start;
-        if (count > capacity - total)                 { count = capacity - total; }
-        if (!account_consumed(engine, stream, count)) { ret total; }
-        memory.raw_copy(?output[total], ?kept_bytes(kept)[kept.start], count);
-        kept.start         = kept.start + count;
-        stream.kept_length = stream.kept_length - count;
-        total              = total + count;
-        if (kept.start == kept.end) { release_kept(engine, stream); }
+    for (total < capacity) {
+        val oldest: view.View = oldest_data(engine, id);
+        var count:  usize     = oldest.len;
+        if (count > capacity - total) { count = capacity - total; }
+        if (count == 0)               { ret total; }
+        memory.raw_copy(?output[total], oldest.data, count);
+        if (!consume_data(engine, id, count)) { ret total; }
+        total = total + count;
     }
-    if (total == capacity || !holds_data(engine, id)) { ret total; }
-    var count: usize = engine.held_length;
-    if (count > capacity - total) { count = capacity - total; }
-    val from: *u8 = engine.held_data;
-    if (!account_consumed(engine, stream, count)) { ret total; }
-    memory.raw_copy(?output[total], from, count);
-    advance_held(engine, count);
-    ret total + count;
+    ret total;
 }
 
 # drops every byte a stream has received, and takes them as read
@@ -6402,7 +6418,7 @@ test keep_data__other_streams_read_on {
 
     # bytes that came later are read after the kept ones, and not before
     if (receive_frame(?fixture, frame.FRAME_DATA, 0, 1, ?bytes[3], 3).kind != EVENT_DATA
-        || consume_data(?fixture.engine, 1, 1) || arrived_data(?fixture.engine, 1) != 6
+        || arrived_data(?fixture.engine, 1) != 6
         || stream_for(?fixture.engine, 1).consumed_pending != 0) { ret 4; }
     if (read_data(?fixture.engine, 1, ?out[0], 4) != 4 || out[0] != 'a' || out[3] != 'd'
         || stream_for(?fixture.engine, 1).consumed_pending != 4
@@ -6420,6 +6436,36 @@ test keep_data__other_streams_read_on {
     fixture.account.budgets[0] = budget;
     if (!keep_data(?fixture.engine, 1) || !skip_data(?fixture.engine, 1)
         || arrived_data(?fixture.engine, 1) != 0 || fixture.account.held != idle) { ret 9; }
+    ret 0;
+}
+
+# what a host lends to a reader stays where it is, and what the reader took of it is
+# taken from the oldest bytes, across the kept ones and the event behind them
+test oldest_data__is_consumed_in_the_order_it_came {
+    var fixture: Fixture;
+    var storage: ExchangeMemory;
+    if (!served_handshake(?fixture) || !open_request(?fixture, 1, false, ?storage)) { ret 1; }
+    val idle:  usize = fixture.account.held;
+    val bytes: [6]u8 = "abcdef";
+    if (oldest_data(?fixture.engine, 1).len != 0 || consume_data(?fixture.engine, 1, 1)) { ret 2; }
+    if (receive_frame(?fixture, frame.FRAME_DATA, 0, 1, ?bytes[0], 4).kind != EVENT_DATA
+        || !keep_data(?fixture.engine, 1)
+        || receive_frame(?fixture, frame.FRAME_DATA, 0, 1, ?bytes[4], 2).kind != EVENT_DATA) { ret 3; }
+
+    val kept: view.View = oldest_data(?fixture.engine, 1);
+    if (kept.len != 4 || kept.data[0] != 'a' || oldest_data(?fixture.engine, 3).len != 0
+        || stream_for(?fixture.engine, 1).consumed_pending != 0) { ret 4; }
+    if (!consume_data(?fixture.engine, 1, 1) || oldest_data(?fixture.engine, 1).len != 3
+        || oldest_data(?fixture.engine, 1).data != ?kept.data[1]) { ret 5; }
+
+    # more than has arrived takes nothing, and the rest goes over the seam
+    if (consume_data(?fixture.engine, 1, 6) || arrived_data(?fixture.engine, 1) != 5
+        || !consume_data(?fixture.engine, 1, 4)) { ret 6; }
+    val held: view.View = oldest_data(?fixture.engine, 1);
+    if (held.len != 1 || held.data[0] != 'f'
+        || !consume_data(?fixture.engine, 1, 1) || fixture.engine.held
+        || fixture.account.held != idle
+        || stream_for(?fixture.engine, 1).consumed_pending != 6) { ret 7; }
     ret 0;
 }
 
