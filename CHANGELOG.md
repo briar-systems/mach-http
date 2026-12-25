@@ -7,6 +7,8 @@
 - `begin_graceful` works at any time before an HTTP/2 or HTTP/3 connection has failed or closed. It was refused once the peer had sent a GOAWAY, and before the peer had sent its preface or settings, which left a host no orderly way to close. A server that closes before the preface now sends its settings and its GOAWAY. #319
 - An HTTP/2 server that closes in order lingers like an HTTP/1.1 one, so a peer that still sends WINDOW_UPDATE frames gets the end of what it is reading. It lost everything still on its way when the connection was reset. `linger_timeout_ns` and `max_linger_bytes` in the engine's configuration set the bounds, and 0 turns it off. #321
 - A linger is over when the peer has been quiet for `linger_timeout_ns`, over HTTP/1.1 too. It was over after that time whatever the peer sent, which cut off a slow one. A peer that keeps sending is let go after `idle_timeout_ns`. #321
+- An orderly HTTP/3 close waits until the peer has acknowledged the streams this side is done with. The QUIC close discarded what was still on its way, so a peer lost the end of the last responses. `close_ready` says that only the close is left, and `forgo_linger` closes without the wait. #323
+- An HTTP/3 connection whose close the transport refused for now is closed later. A failed one was no longer taken as failed, so nothing asked again. #323
 - A SETTINGS frame no longer moves a draining connection back to `OPEN`. #319
 
 ### Changed

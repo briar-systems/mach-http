@@ -463,6 +463,7 @@ pub rec Engine[T] {
     goaway_sent:                bool;
     final_goaway_sent:          bool;
     graceful:                   bool;
+    linger_forgone:             bool;
     close_started:              bool;
     error:                      Error;
     h3_error:                   u64;
@@ -1620,6 +1621,7 @@ pub fun init[T](engine: *Engine[T], role: Role, transport: Transport[T],
     engine.goaway_sent                = false;
     engine.final_goaway_sent          = false;
     engine.graceful                   = false;
+    engine.linger_forgone             = false;
     engine.close_started              = false;
     engine.error                      = ERROR_NONE;
     engine.h3_error                   = H3_NO_ERROR;
@@ -3756,6 +3758,47 @@ fun pending_request_output[T](engine: *Engine[T]) bool {
     ret engine.output_streams != 0;
 }
 
+# close without waiting for the peer to have everything, for a host that needs what the
+# connection holds back now
+pub fun forgo_linger[T](engine: *Engine[T]) {
+    if (engine == nil || !engine.initialized) { ret; }
+    engine.linger_forgone = true;
+}
+
+# whether the peer has every stream this side is done with. the transport releases a stream
+# once the peer has acknowledged its end
+fun delivered[T](engine: *Engine[T]) bool {
+    if (engine.linger_forgone) { ret true; }
+    settle_releases[T](engine);
+    ret engine.state != FAILED && engine.lists[LIST_RELEASING].head == nil
+        && engine.rejected_count == 0;
+}
+
+# whether `progress_close` would close the connection now. a transport that closes discards
+# what the peer has not acknowledged, so an orderly close is ready once the peer has it all.
+# the host's own deadline or the transport's idle timeout bounds the wait. a failed
+# connection is ready once its output has left
+#
+# the engine has no clock, and a transport may also discard what its application has not
+# read yet, so a host that wants to give a slow one time counts it from here
+# ---
+# T:      the transport's context type
+# engine: the connection
+# ret:    true when only the close itself is left
+pub fun close_ready[T](engine: *Engine[T]) bool {
+    if (engine == nil || !engine.initialized || engine.close_started || engine.state == CLOSED
+        || engine.control.count != 0 || engine.encoder.count != 0
+        || engine.decoder.count != 0 || pending_request_output[T](engine)) { ret false; }
+    if (engine.state == FAILED) { ret true; }
+    ret engine.graceful && engine.final_goaway_sent && engine.active_requests == 0
+        && delivered[T](engine);
+}
+
+# close the connection once it is ready for it
+# ---
+# T:      the transport's context type
+# engine: the connection
+# ret:    true when the connection has just closed
 pub fun progress_close[T](engine: *Engine[T]) bool {
     if (engine == nil || !engine.initialized || engine.state == CLOSED) { ret false; }
     if (engine.close_started) {
@@ -3765,15 +3808,16 @@ pub fun progress_close[T](engine: *Engine[T]) bool {
         }
         ret false;
     }
-    if (engine.state != FAILED && (!engine.graceful || !engine.final_goaway_sent
-        || engine.active_requests != 0)) { ret false; }
-    if (engine.control.count != 0 || engine.encoder.count != 0
-        || engine.decoder.count != 0 || pending_request_output[T](engine)) { ret false; }
-    engine.state = CLOSING;
+    if (!close_ready[T](engine)) { ret false; }
+
     val code:   u64                = engine.h3_error;
     val closed: TransportOperation = engine.transport.close(
         engine.transport.context, code);
-    if (closed.status == TRANSPORT_BLOCKED) { ret false; }
+    if (closed.status == TRANSPORT_BLOCKED) {
+        # a failed engine stays failed, or nothing would close it later
+        if (engine.state != FAILED) { engine.state = CLOSING; }
+        ret false;
+    }
     # a transport the peer already closed has satisfied the close
     if (closed.status != TRANSPORT_OK && closed.status != TRANSPORT_CLOSED) {
         engine.error           = ERROR_TRANSPORT;
@@ -5148,6 +5192,72 @@ fun closes_gracefully(fixture: *Fixture) bool {
     }
     ret fixture.engine.state == CLOSED && fixture.io.close_calls == 1
         && fixture.io.close_code == H3_NO_ERROR;
+}
+
+# a fixture whose one request is rejected and whose close has begun, while the peer has not
+# acknowledged the rejection
+#[testing]
+fun closing_undelivered(fixture: *Fixture) *TestWire {
+    var configured: Config = test_config();
+    configured.max_requests = 1;
+    if (!make_fixture(fixture, SERVER, configured)
+        || server_handshake(fixture).kind != EVENT_SETTINGS) { ret nil; }
+
+    # the first request is refused by the final goaway, so only its reset is outstanding
+    var bytes:  [16]u8;
+    val length: usize = static_request(?bytes[0], 16);
+    if (!begin_graceful[TestTransport](?fixture.engine)
+        || !finish_graceful[TestTransport](?fixture.engine)) { ret nil; }
+    val wire: *TestWire = peer_stream(fixture, 0, ?bytes[0], length, true);
+    if (wire == nil || drive(fixture, EVENT_STREAM_ERROR, 16).kind != EVENT_STREAM_ERROR) { ret nil; }
+
+    var i: usize = 0;
+    for (i < 16) {
+        process[TestTransport](?fixture.engine);
+        if (close_ready[TestTransport](?fixture.engine)
+            || progress_close[TestTransport](?fixture.engine)) { ret nil; }
+        i = i + 1;
+    }
+    ret wire;
+}
+
+test close__waits_until_the_peer_has_everything {
+    var fixture: Fixture;
+    val wire:    *TestWire = closing_undelivered(?fixture);
+    if (wire == nil || fixture.io.close_calls != 0) { ret 1; }
+
+    wire.reset_acked = true;
+    wire.stop_acked  = true;
+    if (!close_ready[TestTransport](?fixture.engine)
+        || !progress_close[TestTransport](?fixture.engine) || fixture.engine.state != CLOSED
+        || fixture.io.close_calls != 1 || fixture.io.close_code != H3_NO_ERROR) { ret 2; }
+    ret 0;
+}
+
+test close__forgone_linger_waits_for_nothing {
+    var fixture: Fixture;
+    if (closing_undelivered(?fixture) == nil) { ret 1; }
+    forgo_linger[TestTransport](?fixture.engine);
+    if (!progress_close[TestTransport](?fixture.engine) || fixture.engine.state != CLOSED
+        || fixture.io.close_calls != 1 || fixture.io.close_code != H3_NO_ERROR) { ret 2; }
+    ret 0;
+}
+
+# the transport can refuse a failed connection's close for now, and is asked again
+test close__blocked_after_a_failure_is_asked_again {
+    var fixture: Fixture;
+    if (!make_fixture(?fixture, SERVER, test_config())
+        || server_handshake(?fixture).kind != EVENT_SETTINGS) { ret 1; }
+    fixture.io.close_override = true;
+    fixture.io.close_status   = TRANSPORT_BLOCKED;
+    if (!cancel_connection[TestTransport](?fixture.engine)
+        || progress_close[TestTransport](?fixture.engine)
+        || fixture.engine.state != FAILED) { ret 2; }
+    fixture.io.close_override = false;
+    if (!progress_close[TestTransport](?fixture.engine)
+        || fixture.engine.state != CLOSED
+        || fixture.io.close_code != H3_REQUEST_CANCELLED) { ret 3; }
+    ret 0;
 }
 
 test goaway__graceful_after_the_peers_own {
