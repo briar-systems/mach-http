@@ -9,6 +9,7 @@ use fuzz.h1;
 use fuzz.h2;
 use fuzz.h3;
 use fuzz.qpack;
+use fuzz.response;
 use fuzz.router;
 use fuzz.section;
 use fuzz.verdict;
@@ -45,6 +46,7 @@ pub fun all(out: *Boundary) usize {
     i = put(out, i, "qpack-decoder-stream", qpack.answer_decoder_stream);
     i = put(out, i, "qpack-field-section", qpack.answer_field_section);
     i = put(out, i, "field-section", section.answer);
+    i = put(out, i, "response-section", response.answer);
     i = put(out, i, "websocket-frame", websocket.answer_frame);
     i = put(out, i, "websocket-upgrade", websocket.answer_upgrade);
     i = put(out, i, "websocket-response", websocket.answer_response);

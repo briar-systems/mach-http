@@ -14,11 +14,18 @@ use std.types.view;
 
 use fuzz.verdict;
 
-val LINES: usize = 128;
+# the most lines of an input that are read
+pub val LINES: usize = 128;
 
-var items: [LINES]field.Field;
+# the fields of the last input that was split
+pub var items: [LINES]field.Field;
 
-fun split(data: *u8, len: usize) usize {
+# reads field lines into `items`
+# ---
+# data: the lines
+# len:  how many bytes they are
+# ret:  how many fields they held
+pub fun split(data: *u8, len: usize) usize {
     var count:  usize = 0;
     var offset: usize = 0;
     for (offset < len && count < LINES) {

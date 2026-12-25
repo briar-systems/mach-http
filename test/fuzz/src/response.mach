@@ -1,0 +1,173 @@
+# the head of a response on its way out over http/2 and http/3
+#
+# the input is a status on the first line and then field lines, `name: value`, as a
+# host or an upstream would have set them on the response both engines are handed
+
+use http.core.field;
+use http.core.section;
+use http.h2.hpack;
+use http.h3.qpack;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+use std.types.view;
+
+use lines: fuzz.section;
+use fuzz.verdict;
+
+# `:status` and every line a section input can hold
+val MOST:       usize = lines.LINES + 1;
+val ROOM:       usize = 65536;
+val SECTIONS:   usize = 1;
+val REFERENCES: usize = 1;
+
+var listed:        [MOST]field.Field;
+var output:        [ROOM]u8;
+var encoded:       [ROOM]u8;
+var decoded:       [MOST]field.Field;
+var storage:       [ROOM]u8;
+var pending:       [MOST]hpack.Entry;
+var section_items: [SECTIONS]qpack.Section;
+var references:    [REFERENCES]qpack.Reference;
+
+fun hpack_limits() hpack.Limits {
+    ret hpack.Limits{max_dynamic_table_bytes: 0, max_header_list_bytes: ROOM,
+        max_header_count: MOST, max_string_bytes: ROOM, max_encoded_block_bytes: ROOM};
+}
+
+fun qpack_limits() qpack.Limits {
+    var limits: qpack.Limits = qpack.limits_default();
+    limits.max_table_capacity        = 0;
+    limits.max_blocked_streams       = 0;
+    limits.max_field_bytes           = ROOM;
+    limits.max_field_count           = MOST;
+    limits.max_field_section_bytes   = ROOM;
+    limits.max_encoded_section_bytes = ROOM;
+    limits.max_outstanding_sections  = SECTIONS;
+    limits.max_references            = REFERENCES;
+    ret limits;
+}
+
+# whether what a peer decodes is the listed section, named in lowercase
+fun arrived(count: usize, expected: usize) bool {
+    if (count != expected) { ret false; }
+    var i: usize = 0;
+    for (i < count) {
+        val sent: *field.Field = ?listed[i];
+        val got:  *field.Field = ?decoded[i];
+        if (got.name.len != sent.name.len || !view.view_eq(got.value, sent.value)) { ret false; }
+        var j: usize = 0;
+        for (j < got.name.len) {
+            if (got.name.data[j] != field.lower(sent.name.data[j])) { ret false; }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# encodes the listed section into exactly `room` bytes for HTTP/2, and reads it back
+fun over_h2(count: usize, room: usize, huffman: bool) bool {
+    var table: hpack.DynamicTable;
+    if (!hpack.table_init(?table, nil, 0, nil, 0, 0, 0)) { ret false; }
+    var encoder: hpack.Encoder;
+    if (!hpack.encoder_init(?encoder, ?table, ?output[0], room, ?pending[0], MOST,
+        hpack_limits())) { ret false; }
+    var i: usize = 0;
+    for (i < count) {
+        if (!hpack.encoder_field(?encoder, listed[i], hpack.REPRESENT_AUTO, huffman).ok) { ret false; }
+        i = i + 1;
+    }
+    val written: hpack.Encode = hpack.encoder_finish(?encoder);
+    if (!written.ok || written.written > room) { ret false; }
+
+    var decoder: hpack.Decoder;
+    if (!hpack.decoder_init(?decoder, ?table, ?encoded[0], ROOM, ?decoded[0], MOST, ?storage[0],
+        ROOM, ?pending[0], MOST, hpack_limits())) { ret false; }
+    val read: hpack.Decode = hpack.decoder_feed(?decoder, ?output[0], written.written, true);
+    ret read.status == hpack.DECODE_COMPLETE && arrived(read.count, count);
+}
+
+# the same for HTTP/3
+fun over_h3(count: usize, room: usize, huffman: bool) bool {
+    val limits: qpack.Limits = qpack_limits();
+    var table:  qpack.DynamicTable;
+    if (!qpack.table_init(?table, nil, 0, nil, 0, nil, 0, 0)) { ret false; }
+    var sections: qpack.Sections;
+    if (!qpack.sections_init(?sections, ?section_items[0], SECTIONS, ?references[0], REFERENCES,
+        ?table, limits)) { ret false; }
+    var encoder: qpack.FieldEncoder;
+    if (!qpack.field_encoder_init(?encoder, ?table, ?sections, 0, ?output[0], room, nil, 0,
+        limits)) { ret false; }
+    var i: usize = 0;
+    for (i < count) {
+        if (!qpack.field_encoder_field(?encoder, listed[i], huffman).ok) { ret false; }
+        i = i + 1;
+    }
+    val written: qpack.Encode = qpack.field_encoder_finish(?encoder);
+    if (!written.ok || written.written > room) { ret false; }
+
+    var decoder: qpack.FieldDecoder;
+    if (!qpack.field_decoder_init(?decoder, ?table, ?sections, 0, ?encoded[0], ROOM, ?decoded[0],
+        MOST, ?storage[0], ROOM, limits)) { ret false; }
+    val read: qpack.Decode = qpack.field_decoder_feed(?decoder, ?output[0], written.written, true);
+    ret read.status == qpack.DECODE_COMPLETE && arrived(read.count, count);
+}
+
+pub fun answer(data: *u8, len: usize) verdict.Verdict {
+    var code: usize = 0;
+    var at:   usize = 0;
+    for (at < len && at < 3 && data[at] >= '0' && data[at] <= '9') {
+        code = code * 10 + (data[at] - '0')::usize;
+        at   = at + 1;
+    }
+    if (at != 3 || (at < len && data[at] != '\n')) { ret verdict.answered(0); }
+    if (at < len)                                  { at = at + 1; }
+    val count: usize = lines.split(?data[at], len - at);
+    if (code == 0) { ret verdict.answered(1); }
+
+    # the section as a list has to come out the same as the status and the fields
+    var outbound: section.Outbound = section.Outbound{items: ?lines.items[0], count: count,
+        status: code::u16};
+    var digits: [3]u8;
+    listed[0] = section.status_field(outbound.status, ?digits);
+    var carried: usize = 1;
+    var i:       usize = 0;
+    for (i < count) {
+        if (section.carries(?outbound, i)) {
+            listed[carried] = lines.items[i];
+            carried         = carried + 1;
+        }
+        i = i + 1;
+    }
+    var kind: u8 = section.RESPONSE;
+    if (section.interim(?outbound)) { kind = section.INFORMATIONAL; }
+    var block:    section.Block;
+    var twin:     section.Block;
+    val accepted: bool = section.validate_outbound(?outbound, kind, false, ROOM, ?block);
+    val expected: bool = section.validate(?listed[0], carried, kind, false, ROOM, false, ?twin);
+    var outcome:  u64  = verdict.mix(verdict.mix(code::u64 / 100, verdict.bucket(count)),
+        verdict.bucket(carried));
+    if (accepted != expected) {
+        ret verdict.violated("response: a head and its listed form are not both sent or both refused");
+    }
+    if (!accepted) { ret verdict.answered(verdict.mix(outcome, 2)); }
+    verdict.accept();
+    if (block.status != code::u16 || block.bytes != twin.bytes
+        || block.has_content_length != twin.has_content_length
+        || block.content_length != twin.content_length) {
+        ret verdict.violated("response: a head and its listed form say different things");
+    }
+
+    # and fit the room its size says it needs, over either version
+    val room: usize = section.encoded_bytes(block.bytes);
+    if (room > ROOM) { ret verdict.answered(verdict.mix(outcome, 3)); }
+    if (!over_h2(carried, room, false) || !over_h2(carried, room, true)) {
+        ret verdict.violated("response: http/2 did not fit a head into its room, or changed it");
+    }
+    if (!over_h3(carried, room, false) || !over_h3(carried, room, true)) {
+        ret verdict.violated("response: http/3 did not fit a head into its room, or changed it");
+    }
+    ret verdict.answered(verdict.mix(outcome, 4));
+}

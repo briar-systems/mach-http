@@ -18,6 +18,7 @@ point of the library. Each directory pairs with a row of the registry in
 | `qpack-decoder-stream` | `h3.qpack.decoder_stream_feed` against an encoder with sections outstanding |
 | `qpack-field-section` | `h3.qpack.field_decoder_feed` after the encoder stream at the front of the input |
 | `field-section` | `core.section.validate` for every kind of section, inbound and outbound |
+| `response-section` | `core.section.validate_outbound` on a status and its fields, encoded by `h2.hpack` and `h3.qpack` into the room `encoded_bytes` gives |
 | `websocket-frame` | `websocket.feed`, as a server and as a client |
 | `websocket-upgrade` | `websocket.negotiation.server` and `accept_key`, over http/1.1 and extended CONNECT |
 | `websocket-response` | `websocket.negotiation.validate_h1_response` and `validate_extended_response` |
@@ -27,7 +28,8 @@ Most boundaries read the input as the bytes of their wire. A few read it as a
 small script: `hpack` is a table-setting byte and then header blocks, each a
 two-byte length and that many bytes; `qpack-field-section` is a two-byte length,
 that many bytes of encoder stream, and one field section; `field-section` is
-`name: value` lines. `websocket-upgrade`, `websocket-response` and `router`
+`name: value` lines, and `response-section` a status and then those lines.
+`websocket-upgrade`, `websocket-response` and `router`
 read a message head, parsed by the http/1.1 parser as the connection engine
 would hand it over.
 
