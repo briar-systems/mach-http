@@ -6,6 +6,7 @@ use http.core.deadline;
 use http.core.exchange;
 use http.core.field;
 use http.core.head;
+use http.core.linger;
 use http.core.message;
 #[testing]
 use http.core.method;
@@ -218,6 +219,10 @@ pub rec Settings {
 # write_timeout_ns:    a transport write, and a stream or connection send stall, 0
 #                      for no limit
 # total_timeout_ns:    the connection's whole life, 0 for no limit
+# linger_timeout_ns:   how long a server that closes in order waits for a peer that
+#                      sends nothing, 0 for no linger. one that keeps sending has
+#                      idle_timeout_ns
+# max_linger_bytes:    how much input it discards meanwhile
 pub rec Config {
     local:                   Settings;
     hpack:                   hpack.Limits;
@@ -241,6 +246,8 @@ pub rec Config {
     idle_timeout_ns:         u64;
     write_timeout_ns:        u64;
     total_timeout_ns:        u64;
+    linger_timeout_ns:       u64;
+    max_linger_bytes:        u64;
 }
 
 # the buffers a decoding stream holds. a borrowed set is acquired all or nothing
@@ -444,6 +451,9 @@ pub rec Engine {
     recv_window:           i64;
     consumed_pending:      u32;
     scheduled_stream:      u32;
+    shutdown_pending:      bool;
+    shutdown_token:        transport.Token;
+    lingering:             linger.Linger;
     close_pending:         bool;
     close_token:           transport.Token;
     error:                 Error;
@@ -497,6 +507,8 @@ pub fun config_default() Config {
         idle_timeout_ns:         60000000000,
         write_timeout_ns:        30000000000,
         total_timeout_ns:        0,
+        linger_timeout_ns:       5000000000,
+        max_linger_bytes:        1048576,
     };
 }
 
@@ -577,7 +589,8 @@ fun config_valid(configured: Config) bool {
         && deadline.optional_valid(configured.request_timeout_ns)
         && deadline.duration_valid(configured.idle_timeout_ns)
         && deadline.optional_valid(configured.write_timeout_ns)
-        && deadline.optional_valid(configured.total_timeout_ns);
+        && deadline.optional_valid(configured.total_timeout_ns)
+        && deadline.optional_valid(configured.linger_timeout_ns);
 }
 
 fun memory_valid(memory_value: StreamMemory, configured: Config) bool {
@@ -1630,8 +1643,8 @@ fun release_all(engine: *Engine) {
 # survive a reuse.
 pub fun destroy(engine: *Engine) bool {
     if (engine == nil || !engine.initialized) { ret false; }
-    if (engine.read_pending || engine.write_pending || engine.close_pending
-        || engine.held || (engine.state != CLOSED && engine.active_streams != 0)) { ret false; }
+    if (engine.read_pending || engine.write_pending || engine.shutdown_pending
+        || engine.close_pending || engine.held || (engine.state != CLOSED && engine.active_streams != 0)) { ret false; }
     engine.header_output_active = false;
     engine.write_length         = 0;
     release_all(engine);
@@ -2158,15 +2171,18 @@ pub fun submit_read(engine: *Engine) bool {
         || engine.state == CLOSED || engine.state == CLOSING || engine.state == FAILED) {
         ret false;
     }
+    if (submit_input(engine)) { ret true; }
+    fail_connection(engine, ERROR_TRANSPORT, H2_INTERNAL_ERROR);
+    ret false;
+}
+
+fun submit_input(engine: *Engine) bool {
     engine.input_length = 0;
     engine.input_offset = 0;
     val submitted: res[transport.Token, io_error.Error] = transport.read(
         engine.transport, engine.scope, engine.read_buffer, engine.read_capacity,
         engine.next_generation::usize);
-    if ((sel submitted.err)) {
-        fail_connection(engine, ERROR_TRANSPORT, H2_INTERNAL_ERROR);
-        ret false;
-    }
+    if ((sel submitted.err)) { ret false; }
     engine.read_token   = submitted.ok;
     engine.read_pending = true;
     ret true;
@@ -3076,6 +3092,8 @@ pub fun complete_io(engine: *Engine, completion: *transport.Completion,
         && (!engine.read_pending || !transport.token_equal(completion.token, engine.read_token)))
         || (completion.kind == transport.WRITE
         && (!engine.write_pending || !transport.token_equal(completion.token, engine.write_token)))
+        || (completion.kind == transport.SHUTDOWN_WRITE
+        && (!engine.shutdown_pending || !transport.token_equal(completion.token, engine.shutdown_token)))
         || (completion.kind == transport.CLOSE
         && (!engine.close_pending || !transport.token_equal(completion.token, engine.close_token)))) {
         ret fail_connection(engine, ERROR_STATE, H2_INTERNAL_ERROR);
@@ -3085,6 +3103,10 @@ pub fun complete_io(engine: *Engine, completion: *transport.Completion,
     }
     if (completion.kind == transport.READ) {
         engine.read_pending = false;
+        if (letting_go(engine)) {
+            discard_input(engine, completion, now);
+            ret event(engine, EVENT_NONE);
+        }
         if (completion.status == transport.IO_COMPLETE
             || completion.status == transport.IO_END) {
             if (completion.status == transport.IO_COMPLETE && completion.count == 0) {
@@ -3117,6 +3139,12 @@ pub fun complete_io(engine: *Engine, completion: *transport.Completion,
         engine.write_offset = engine.write_offset + completion.count;
         if (engine.write_offset == engine.write_length) { complete_output(engine); }
         flush_window_update(engine);
+        ret event(engine, EVENT_NONE);
+    }
+    if (completion.kind == transport.SHUTDOWN_WRITE) {
+        engine.shutdown_pending = false;
+        engine.write_deadline   = deadline.none();
+        if (letting_go(engine) && completion.status == transport.IO_COMPLETE) { begin_linger(engine); }
         ret event(engine, EVENT_NONE);
     }
     engine.close_pending = false;
@@ -3547,8 +3575,9 @@ fun time_out_stream(engine: *Engine, kind: usize, error: Error) Event {
 # deadline is the caller's and is not included
 pub fun next_deadline(engine: *Engine) deadline.Deadline {
     if (engine == nil || !engine.initialized || engine.state == CLOSED
-        || engine.state == CLOSING || engine.close_pending) { ret deadline.none(); }
-    if (engine.state == FAILED) { ret engine.write_deadline; }
+        || engine.close_pending) { ret deadline.none(); }
+    if (engine.state == CLOSING) { ret deadline.earlier(engine.write_deadline, engine.lingering.due); }
+    if (engine.state == FAILED)  { ret engine.write_deadline; }
     var result: deadline.Deadline = engine.total_deadline;
     result = deadline.earlier(result, engine.wait_deadline);
     result = deadline.earlier(result, engine.idle_deadline);
@@ -3571,8 +3600,11 @@ pub fun tick(engine: *Engine, now: time.Instant) Event {
         ret invalid;
     }
     engine.now = deadline.latest(engine.now, now);
-    if (engine.state == CLOSED)  { ret event(engine, EVENT_CLOSED); }
-    if (engine.state == CLOSING) { ret event(engine, EVENT_NONE); }
+    if (engine.state == CLOSED) { ret event(engine, EVENT_CLOSED); }
+    if (engine.state == CLOSING) {
+        settle_linger(engine);
+        ret event(engine, EVENT_NONE);
+    }
     if (engine.state == FAILED) {
         settle_failure(engine);
         ret failure_event(engine);
@@ -3646,16 +3678,101 @@ pub fun finish_graceful(engine: *Engine) bool {
 
 # every output settled, and the connection failed or sent its final goaway with no stream left
 fun close_ready(engine: *Engine) bool {
-    ret !engine.close_pending && engine.state != CLOSED && output_idle(engine)
+    ret !engine.close_pending && engine.state != CLOSED && engine.state != CLOSING
+        && output_idle(engine)
         && (engine.state == FAILED || (engine.final_goaway_sent
         && engine.active_local == 0 && engine.active_remote == 0));
 }
 
+# close without a linger, for a host that needs what the connection holds back now
+pub fun forgo_linger(engine: *Engine) {
+    if (engine == nil || !engine.initialized) { ret; }
+    engine.configured.linger_timeout_ns = 0;
+    linger.finish(?engine.lingering);
+}
+
+# take the next step of the close, once the connection is ready for it. a server that
+# closes in order shuts its write side and lingers first, so its peer can still read
+# what was sent. a failed connection closes at once, and so does a client, whose peer
+# has nothing left to lose
+# ---
+# engine: the connection
+# ret:    true when something was submitted, so there may be more to do
 pub fun progress_close(engine: *Engine) bool {
-    if (engine == nil || !engine.initialized || !close_ready(engine)) { ret false; }
+    if (engine == nil || !engine.initialized) { ret false; }
+    if (engine.state == CLOSING)              { ret progress_linger(engine); }
+    if (!close_ready(engine))                 { ret false; }
+
+    val lingers: bool = engine.state != FAILED && engine.role == SERVER
+        && engine.configured.linger_timeout_ns != 0;
     engine.state = CLOSING;
+    if (lingers && submit_shutdown(engine)) { ret true; }
     submit_close(engine);
     ret engine.close_pending || engine.state == CLOSED;
+}
+
+# the connection has begun to close, and its transport not yet
+fun letting_go(engine: *Engine) bool {
+    ret engine.state == CLOSING && !engine.close_pending;
+}
+
+# the last a slow peer takes may still be ahead of the shutdown, which has as long as
+# any write
+fun submit_shutdown(engine: *Engine) bool {
+    val submitted: res[transport.Token, io_error.Error] = transport.shutdown_write(
+        engine.transport, engine.scope, engine.next_generation::usize);
+    if ((sel submitted.err)) { ret false; }
+    engine.shutdown_token   = submitted.ok;
+    engine.shutdown_pending = true;
+    engine.write_deadline   = deadline.after_optional(engine.now, engine.configured.write_timeout_ns);
+    ret true;
+}
+
+fun begin_linger(engine: *Engine) {
+    val held: usize = input_available(engine);
+    engine.input_offset = engine.input_length;
+    if (engine.input_eof) { ret; }
+    linger.start(?engine.lingering, linger.Limits{
+        quiet_ns:   engine.configured.linger_timeout_ns,
+        longest_ns: engine.configured.idle_timeout_ns,
+        max_bytes:  engine.configured.max_linger_bytes
+    }, held, engine.now);
+}
+
+# input of a connection that is closing is only counted. an end that comes before the
+# linger leaves it nothing to wait for
+fun discard_input(engine: *Engine, completion: *transport.Completion, now: time.Instant) {
+    engine.now = deadline.latest(engine.now, now);
+    if (engine.lingering.active)                    { linger.take(?engine.lingering, completion, engine.now); }
+    or (completion.status != transport.IO_COMPLETE) { engine.input_eof = true; }
+}
+
+# the linger has a step to take: a read to submit, or the close that ends it
+fun linger_ready(engine: *Engine) bool {
+    ret letting_go(engine) && !engine.shutdown_pending
+        && (!engine.lingering.active || (!engine.read_pending && !engine.held));
+}
+
+fun progress_linger(engine: *Engine) bool {
+    if (!linger_ready(engine)) { ret false; }
+    if (engine.lingering.active) {
+        if (submit_input(engine)) { ret true; }
+        linger.finish(?engine.lingering);
+    }
+    submit_close(engine);
+    ret engine.close_pending || engine.state == CLOSED;
+}
+
+# the time a closing connection has, for its shutdown and then for its linger. a peer
+# that takes nothing more does not hold it, and neither does a host that has cancelled
+fun settle_linger(engine: *Engine) {
+    if (!letting_go(engine)) { ret; }
+    linger.expire(?engine.lingering, engine.now);
+    if (!scope_active(engine.scope)) { linger.finish(?engine.lingering); }
+    if (engine.shutdown_pending && deadline.expired(engine.write_deadline, engine.now)) {
+        engine.write_deadline = deadline.none();
+        submit_close(engine);
+    }
 }
 
 # the next process would report an event or make progress without new input.
@@ -3684,7 +3801,7 @@ pub fun pending_work(engine: *Engine) bool {
         && (engine.write_length != 0 || (!engine.memory_blocked && frame_ready(engine)))) {
         ret true;
     }
-    ret event_ready(engine) || close_ready(engine)
+    ret event_ready(engine) || close_ready(engine) || linger_ready(engine)
         || (!engine.memory_blocked && scheduler_open(engine)
         && !list_empty(engine, LIST_WRITABLE));
 }
@@ -3707,6 +3824,8 @@ rec TestIO {
     close_token:  transport.Token;
     close_calls:  usize;
     refuse_write: bool;
+    shutdown:     transport.Token;
+    shutdowns:    usize;
 }
 
 #[testing]
@@ -3737,6 +3856,9 @@ fun test_write(context: ptr, token: transport.Token, scope: *cancel.Scope,
 #[testing]
 fun test_shutdown(context: ptr, token: transport.Token,
     scope: *cancel.Scope) res[bool, io_error.Error] {
+    val io: *TestIO = context::*TestIO;
+    io.shutdown  = token;
+    io.shutdowns = io.shutdowns + 1;
     ret res[bool, io_error.Error].ok{true};
 }
 
@@ -3839,6 +3961,7 @@ fun make_buffers(fixture: *Fixture, classes: *buffers.ClassConfig, class_count: 
 fun test_config() Config {
     var configured: Config = config_default();
     configured.total_timeout_ns              = 300000000000;
+    configured.linger_timeout_ns             = 0;
     configured.max_streams                   = 4;
     configured.local.header_table_size       = 4096;
     configured.local.max_concurrent_streams  = 4;
@@ -6763,6 +6886,111 @@ test close__graceful_before_the_preface {
     if (complete_io(?fixture.engine, ?written, fixture.clock).kind == EVENT_ERROR) { ret 3; }
     if (!finish_graceful(?fixture.engine) || !goaway_written(?fixture, H2_NO_ERROR)
         || !drain_output(?fixture) || !closes(?fixture)) { ret 4; }
+    ret 0;
+}
+
+# a server with a linger of five seconds that has shut its write side after its goaways
+#[testing]
+fun shut_in_order(fixture: *Fixture) bool {
+    var configured: Config = test_config();
+    configured.linger_timeout_ns = 5000000000;
+    if (!make_fixture(fixture, SERVER, configured)
+        || server_handshake(fixture).kind != EVENT_SETTINGS || !drain_output(fixture)
+        || !begin_graceful(?fixture.engine) || !finish_graceful(?fixture.engine)
+        || !drain_output(fixture)) { ret false; }
+    ret progress_close(?fixture.engine) && fixture.io.shutdowns == 1
+        && fixture.io.close_calls == 0 && !pending_work(?fixture.engine)
+        && !progress_close(?fixture.engine);
+}
+
+#[testing]
+fun shutdown_settles(fixture: *Fixture) bool {
+    var done: transport.Completion = transport.completed(fixture.io.shutdown,
+        transport.SHUTDOWN_WRITE, 0);
+    ret complete_io(?fixture.engine, ?done, fixture.clock).kind == EVENT_NONE;
+}
+
+# closing under a peer that still sends would reset it before it has read the rest
+test close__lingers_while_its_peer_sends {
+    var fixture: Fixture;
+    if (!shut_in_order(?fixture) || !shutdown_settles(?fixture)
+        || !due_at(next_deadline(?fixture.engine), test_now(105))
+        || !pending_work(?fixture.engine)) { ret 1; }
+
+    # what comes is counted and never parsed, and earns the peer more time
+    if (!progress_close(?fixture.engine) || !fixture.engine.read_pending
+        || pending_work(?fixture.engine)) { ret 2; }
+    fixture.clock = test_now(104);
+    memory.raw_fill(fixture.io.read_buffer, 0xff, 13);
+    var input: transport.Completion = transport.completed(fixture.io.read_token,
+        transport.READ, 13);
+    if (complete_io(?fixture.engine, ?input, fixture.clock).kind != EVENT_NONE
+        || process(?fixture.engine, fixture.clock).kind != EVENT_NONE
+        || fixture.engine.lingering.taken != 13 || fixture.engine.error != ERROR_NONE
+        || !due_at(next_deadline(?fixture.engine), test_now(109))) { ret 3; }
+
+    if (!progress_close(?fixture.engine) || fixture.io.close_calls != 0) { ret 4; }
+    var ended: transport.Completion = transport.end(fixture.io.read_token, 0);
+    if (complete_io(?fixture.engine, ?ended, fixture.clock).kind != EVENT_NONE
+        || !pending_work(?fixture.engine) || !progress_close(?fixture.engine)
+        || fixture.io.close_calls != 1 || !closes(?fixture)) { ret 5; }
+    ret 0;
+}
+
+test close__forgone_linger_closes_at_once {
+    var fixture: Fixture;
+    if (!shut_in_order(?fixture) || !shutdown_settles(?fixture)) { ret 1; }
+    forgo_linger(?fixture.engine);
+    if (!progress_close(?fixture.engine) || fixture.io.close_calls != 1
+        || !closes(?fixture)) { ret 2; }
+    ret 0;
+}
+
+test close__linger_ends_at_its_deadline {
+    var fixture: Fixture;
+    if (!shut_in_order(?fixture) || !shutdown_settles(?fixture)
+        || !progress_close(?fixture.engine) || !fixture.engine.read_pending) { ret 1; }
+    if (tick(?fixture.engine, test_now(104)).kind != EVENT_NONE
+        || pending_work(?fixture.engine)) { ret 2; }
+
+    # even with a read still pending, which the close cancels
+    if (tick(?fixture.engine, test_now(105)).kind != EVENT_NONE
+        || !progress_close(?fixture.engine) || fixture.io.close_calls != 1) { ret 3; }
+    var cancelled: transport.Completion = transport.failed(fixture.io.read_token,
+        transport.READ, 0, io_error.make(io_error.CANCELLED, io_error.OP_READ));
+    complete_io(?fixture.engine, ?cancelled, test_now(105));
+    if (!closes(?fixture)) { ret 4; }
+    ret 0;
+}
+
+# a peer that has stopped reading can hold the shutdown back, for as long as a write
+test close__shutdown_has_the_time_of_a_write {
+    var fixture: Fixture;
+    if (!shut_in_order(?fixture)
+        || !due_at(next_deadline(?fixture.engine), test_now(130))
+        || tick(?fixture.engine, test_now(130)).kind != EVENT_NONE
+        || fixture.io.close_calls != 1) { ret 1; }
+    var cancelled: transport.Completion = transport.failed(fixture.io.shutdown,
+        transport.SHUTDOWN_WRITE, 0, io_error.make(io_error.CANCELLED, io_error.OP_WRITE));
+    if (complete_io(?fixture.engine, ?cancelled, test_now(130)).kind != EVENT_NONE
+        || fixture.engine.lingering.active || !closes(?fixture)) { ret 2; }
+    ret 0;
+}
+
+test close__cancelled_or_failed_connection_does_not_linger {
+    var fixture: Fixture;
+    if (!shut_in_order(?fixture) || !shutdown_settles(?fixture)) { ret 1; }
+    cancel.cancel(?fixture.operation_root);
+    if (tick(?fixture.engine, fixture.clock).kind != EVENT_NONE
+        || !progress_close(?fixture.engine) || fixture.io.close_calls != 1
+        || fixture.engine.read_pending || !closes(?fixture)) { ret 2; }
+
+    var failed:     Fixture;
+    var configured: Config = test_config();
+    configured.linger_timeout_ns = 5000000000;
+    if (!make_fixture(?failed, SERVER, configured)
+        || !times_out_at(?failed, 110, ERROR_HEADER_TIMEOUT)
+        || !closes(?failed) || failed.io.shutdowns != 0) { ret 3; }
     ret 0;
 }
 

@@ -1,0 +1,145 @@
+# how a server lets go of a connection it has finished with
+#
+# closing a socket that still receives makes the stack answer with a reset, and a
+# peer that is reset loses whatever it had not read yet (rfc 9112 section 9.6). so
+# a server shuts its write side, reads and discards what the peer still sends, and
+# closes once the peer has closed, has gone quiet, or has had enough of it.
+#
+# the engines submit the reads. this only says how long to go on.
+
+use http.core.deadline;
+use http.core.transport;
+use std.chrono.time;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+
+# the bounds of one linger
+# ---
+# quiet_ns:   how long the peer may send nothing, 0 for no linger at all
+# longest_ns: how long a peer that keeps sending may take, never below quiet_ns
+# max_bytes:  how much input is discarded
+pub rec Limits {
+    quiet_ns:   u64;
+    longest_ns: u64;
+    max_bytes:  u64;
+}
+
+# a linger, zeroed for one that has not started
+# ---
+# active: input is still to be discarded
+# limits: the bounds it started with
+# taken:  how much input it has discarded
+# end:    when it is over whatever the peer sends
+# due:    when it is over unless the peer sends more, inactive once it is over
+pub rec Linger {
+    active: bool;
+    limits: Limits;
+    taken:  u64;
+    end:    deadline.Deadline;
+    due:    deadline.Deadline;
+}
+
+# start once the write side is shut. a linger with nothing to wait for is over at once
+# ---
+# linger: the linger to start
+# limits: its bounds
+# taken:  how much input the engine held already, which it discards too
+# now:    the current instant
+pub fun start(linger: *Linger, limits: Limits, taken: usize, now: time.Instant) {
+    linger.limits = limits;
+    linger.taken  = taken::u64;
+    var longest: u64 = limits.longest_ns;
+    if (longest < limits.quiet_ns) { longest = limits.quiet_ns; }
+    linger.end    = deadline.after(now, longest);
+    linger.active = true;
+    wait(linger, now);
+    if (limits.quiet_ns == 0 || linger.taken >= limits.max_bytes) { finish(linger); }
+}
+
+# count what a read returned, which is discarded. any end but more input is the last
+# ---
+# linger:     the active linger
+# completion: the read's completion
+# now:        the current instant
+pub fun take(linger: *Linger, completion: *transport.Completion, now: time.Instant) {
+    if (completion.status == transport.IO_COMPLETE && completion.count != 0) {
+        linger.taken = linger.taken + completion.count::u64;
+        if (linger.taken < linger.limits.max_bytes) {
+            wait(linger, now);
+            ret;
+        }
+    }
+    finish(linger);
+}
+
+# end a linger whose time is up
+pub fun expire(linger: *Linger, now: time.Instant) {
+    if (deadline.expired(linger.due, now)) { finish(linger); }
+}
+
+# end a linger whatever its peer does
+pub fun finish(linger: *Linger) {
+    linger.active = false;
+    linger.due    = deadline.none();
+}
+
+# the peer has until it has been quiet for too long, or has taken too long altogether
+fun wait(linger: *Linger, now: time.Instant) {
+    linger.due = deadline.earlier(deadline.after(now, linger.limits.quiet_ns), linger.end);
+}
+
+#[testing]
+fun at(seconds: i64) time.Instant {
+    ret time.Instant{sec: seconds, nsec: 0};
+}
+
+#[testing]
+fun received(count: usize) transport.Completion {
+    var token: transport.Token;
+    ret transport.completed(token, transport.READ, count);
+}
+
+test linger__input_extends_it_to_its_longest {
+    var linger: Linger;
+    val limits: Limits = Limits{quiet_ns: 5000000000, longest_ns: 12000000000, max_bytes: 100};
+    start(?linger, limits, 10, at(100));
+    if (!linger.active || linger.due.at.sec != 105) { ret 1; }
+
+    var input: transport.Completion = received(20);
+    take(?linger, ?input, at(104));
+    if (!linger.active || linger.taken != 30 || linger.due.at.sec != 109) { ret 2; }
+    take(?linger, ?input, at(108));
+    if (!linger.active || linger.due.at.sec != 112) { ret 3; }
+
+    expire(?linger, at(111));
+    if (!linger.active) { ret 4; }
+    expire(?linger, at(112));
+    if (linger.active || linger.due.active) { ret 5; }
+    ret 0;
+}
+
+test linger__ends_with_its_peer_or_its_bytes {
+    var linger: Linger;
+    val limits: Limits = Limits{quiet_ns: 5000000000, longest_ns: 0, max_bytes: 100};
+    start(?linger, limits, 0, at(100));
+    # a longest below the quiet time is the quiet time
+    if (!linger.active || linger.due.at.sec != 105) { ret 1; }
+    var token: transport.Token;
+    var ended: transport.Completion = transport.end(token, 0);
+    take(?linger, ?ended, at(101));
+    if (linger.active) { ret 2; }
+
+    start(?linger, limits, 60, at(100));
+    var input: transport.Completion = received(40);
+    take(?linger, ?input, at(101));
+    if (linger.active || linger.taken != 100) { ret 3; }
+
+    # nothing to wait for
+    start(?linger, limits, 100, at(100));
+    if (linger.active) { ret 4; }
+    start(?linger, Limits{quiet_ns: 0, longest_ns: 9, max_bytes: 100}, 0, at(100));
+    if (linger.active || linger.due.active) { ret 5; }
+    ret 0;
+}

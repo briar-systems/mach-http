@@ -16,6 +16,7 @@ fwd http.core.records;
 fwd http.core.streams;
 fwd http.core.content;
 fwd http.core.deadline;
+fwd http.core.linger;
 fwd http.core.date;
 fwd http.core.retry_after;
 fwd http.core.section;

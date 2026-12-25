@@ -2,6 +2,7 @@ use http.core.body;
 use http.core.deadline;
 use http.core.field;
 use http.core.head;
+use http.core.linger;
 use http.core.message;
 use http.core.method;
 use http.core.status;
@@ -128,7 +129,8 @@ pub val OFFER_ERROR:   OfferStatus = 5;
 # idle_timeout_ns:    a connection between requests
 # write_timeout_ns:   a transport write, 0 for no limit
 # total_timeout_ns:   the connection's whole life, 0 for no limit
-# linger_timeout_ns:  how long a closing server discards input, 0 for no linger
+# linger_timeout_ns:  how long a closing server waits for a peer that sends nothing,
+#                     0 for no linger. one that keeps sending has idle_timeout_ns
 # read_bytes:         the read buffer, held from readability until its input is consumed
 # write_bytes:        the write buffer, held while output is staged
 # slot_storage_bytes: a slot's request line, fields and trailers as they are on the
@@ -278,9 +280,7 @@ pub rec Engine {
     shutdown_pending:   bool;
     shutdown_done:      bool;
     shutdown_token:     transport.Token;
-    linger_done:        bool;
-    lingered:           u64;
-    linger_deadline:    Deadline;
+    lingering:          linger.Linger;
     close_pending:      bool;
     close_token:        transport.Token;
     graceful_requested: bool;
@@ -573,9 +573,7 @@ pub fun init(engine: *Engine, role: Role, connection_transport: *transport.Trans
     engine.held_slot          = NO_SLOT;
     engine.shutdown_pending   = false;
     engine.shutdown_done      = false;
-    engine.linger_done        = false;
-    engine.lingered           = 0;
-    engine.linger_deadline    = Deadline{active: false, at: now};
+    engine.lingering          = linger.Linger{};
     engine.close_pending      = false;
     engine.graceful_requested = false;
     engine.tunnel_slot        = NO_SLOT;
@@ -784,7 +782,7 @@ pub fun next_deadline(engine: *Engine) Deadline {
     if (engine == nil || !engine.initialized || engine.state == CLOSED || engine.state == TUNNEL
         || engine.state == CLOSING || engine.state == FAILED) { ret result; }
     result = deadline.earlier(result, engine.total_deadline);
-    result = deadline.earlier(result, engine.linger_deadline);
+    result = deadline.earlier(result, engine.lingering.due);
     if (engine.count == 0) {
         result = deadline.earlier(result, engine.idle_deadline);
         result = deadline.earlier(result, engine.wait_deadline);
@@ -818,10 +816,10 @@ pub fun tick(engine: *Engine, now: time.Instant) Event {
         ret empty_event(engine, EVENT_ERROR);
     }
     val reason: cancel.Reason = cancel.reason(engine.scope);
-    if ((sel reason.timed_out))                                           { ret fail(engine, ERROR_TOTAL_TIMEOUT); }
-    if (!(sel reason.active))                                             { ret fail(engine, ERROR_CANCELLED); }
-    if (deadline.expired(engine.total_deadline, now))                     { ret fail(engine, ERROR_TOTAL_TIMEOUT); }
-    if (deadline.expired(engine.linger_deadline, now))                    { end_linger(engine); }
+    if ((sel reason.timed_out))                       { ret fail(engine, ERROR_TOTAL_TIMEOUT); }
+    if (!(sel reason.active))                         { ret fail(engine, ERROR_CANCELLED); }
+    if (deadline.expired(engine.total_deadline, now)) { ret fail(engine, ERROR_TOTAL_TIMEOUT); }
+    linger.expire(?engine.lingering, now);
     if (engine.count == 0 && deadline.expired(engine.idle_deadline, now)) { ret fail(engine, ERROR_IDLE_TIMEOUT); }
     if (engine.count == 0 && deadline.expired(engine.wait_deadline, now)) { ret fail(engine, ERROR_HEADER_TIMEOUT); }
     var offset: usize = 0;
@@ -1267,7 +1265,7 @@ pub fun complete_io(engine: *Engine, completion: *transport.Completion,
     # once the write side is shut, input is only discarded
     if (engine.shutdown_done
         && (completion.kind == transport.READ || completion.kind == transport.READABLE)) {
-        linger_input(engine, completion);
+        linger_input(engine, completion, now);
         ret empty_event(engine, EVENT_NONE);
     }
     if (completion.kind == transport.READABLE) {
@@ -1680,36 +1678,27 @@ fun protocol_done(engine: *Engine) bool {
     ret true;
 }
 
-# a server whose write side is shut keeps reading and discarding what its peer
-# still sends, until the peer ends its stream, max_linger_bytes arrived, or
-# linger_timeout_ns passed. closing with that input unread would have the peer's
-# stack reset the connection, and the peer could lose the response it has not
-# read yet (rfc 9112 section 9.6)
+# a server whose write side is shut lingers, so its peer can read what was sent. a
+# client has sent nothing its peer could still lose
 fun begin_linger(engine: *Engine, now: time.Instant) {
     engine.idle_deadline.active = false;
     engine.wait_deadline.active = false;
-    engine.lingered             = input_available(engine)::u64;
-    engine.input_offset         = engine.input_length;
-    engine.linger_deadline      = deadline.after_optional(now, engine.configured.linger_timeout_ns);
-    if (engine.role != SERVER || engine.input_eof || !engine.linger_deadline.active
-        || engine.lingered >= engine.configured.max_linger_bytes) { end_linger(engine); }
+    val held: usize = input_available(engine);
+    engine.input_offset = engine.input_length;
+    if (engine.role != SERVER || engine.input_eof) { ret; }
+    linger.start(?engine.lingering, linger.Limits{
+        quiet_ns:   engine.configured.linger_timeout_ns,
+        longest_ns: engine.configured.idle_timeout_ns,
+        max_bytes:  engine.configured.max_linger_bytes
+    }, held, now);
 }
 
-fun end_linger(engine: *Engine) {
-    engine.linger_done            = true;
-    engine.linger_deadline.active = false;
-}
-
-fun linger_input(engine: *Engine, completion: *transport.Completion) {
+fun linger_input(engine: *Engine, completion: *transport.Completion, now: time.Instant) {
     if (completion.status == transport.IO_COMPLETE && completion.kind == transport.READABLE) {
         engine.readable = true;
         ret;
     }
-    if (completion.status == transport.IO_COMPLETE && completion.count != 0) {
-        engine.lingered = engine.lingered + completion.count::u64;
-        if (engine.lingered < engine.configured.max_linger_bytes) { ret; }
-    }
-    end_linger(engine);
+    linger.take(?engine.lingering, completion, now);
 }
 
 pub fun progress_close(engine: *Engine) bool {
@@ -1726,13 +1715,13 @@ pub fun progress_close(engine: *Engine) bool {
         engine.shutdown_pending = true;
         ret true;
     }
-    if (engine.shutdown_done && !engine.linger_done) {
+    if (engine.shutdown_done && engine.lingering.active) {
         if (engine.read_pending) { ret false; }
         val submitted: Submitted = submit_input(engine);
         if (submitted == SUBMITTED) { ret true; }
         # a refused buffer is retried when the account is ready, or the linger ends
         if (submitted == SUBMIT_MEMORY) { ret false; }
-        end_linger(engine);
+        linger.finish(?engine.lingering);
     }
     if (engine.shutdown_done && !engine.close_pending) {
         engine.state = CLOSING;
@@ -3075,7 +3064,7 @@ test rejection__malformed_head_is_answered_then_the_connection_closes {
     var late: transport.Completion = transport.completed(fixture.io.read_token, transport.READ, 18);
     if (complete_io(?fixture.engine, ?late, now).kind != EVENT_NONE
         || process(?fixture.engine, now).kind != EVENT_NONE || fixture.engine.count != 0
-        || fixture.engine.lingered != 18
+        || fixture.engine.lingering.taken != 18
         || !progress_close(?fixture.engine) || fixture.io.close_calls != 0) { ret 12; }
     # the linger ends at its deadline even with a read still pending
     if (tick(?fixture.engine, test_now(105)).kind != EVENT_NONE

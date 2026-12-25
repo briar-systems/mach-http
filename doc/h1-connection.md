@@ -218,7 +218,8 @@ peer's stack reset the connection, and the peer could lose the response it has n
 read yet. Input the engine held when the write side shut is discarded too.
 
 The linger ends at the first of the peer's end of stream, `max_linger_bytes`
-discarded, or `linger_timeout_ns` after the shutdown completed. A
+discarded, or `linger_timeout_ns` without anything from the peer. A peer that keeps
+sending is let go after `idle_timeout_ns` at the latest. A
 `linger_timeout_ns` of zero closes right after the shutdown, and a client engine
 never lingers. While lingering, `progress_close` submits the reads, `complete_io`
 discards what they return, and `process` reports nothing. `next_deadline` includes
