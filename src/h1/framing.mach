@@ -158,7 +158,7 @@ pub fun connect_authority(value: view.View) bool {
 
 pub fun request_host(version: message.Version, fields: *field.Fields) bool {
     if (version.major != 1 || (version.minor != 0 && version.minor != 1)
-        || fields == nil || !field.validate(fields, fields.limits, false)) { ret false; }
+        || fields == nil || !field.bounded(fields, fields.limits)) { ret false; }
     var count: usize = 0;
     var valid: bool  = true;
     var i:     usize = 0;
@@ -360,7 +360,7 @@ pub fun none(keep_alive: bool) Plan {
 fun inspect(version: message.Version, fields: *field.Fields, content_present: *bool,
     length: *u64, transfer: *Transfer, keep_alive: *bool) Error {
     if (!message.valid_version(version) || version.wire != message.WIRE_H1) { ret FRAME_INVALID_VERSION; }
-    if (fields == nil || !field.validate(fields, fields.limits, false))     { ret FRAME_INVALID_FIELDS; }
+    if (fields == nil || !field.bounded(fields, fields.limits))             { ret FRAME_INVALID_FIELDS; }
     val connection: Connection = connection_fields(fields);
     if (!connection.valid) { ret FRAME_INVALID_CONNECTION; }
     @keep_alive = persistent(version, connection);

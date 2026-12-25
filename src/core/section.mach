@@ -382,3 +382,17 @@ test validate__names_strict_inbound_case_insensitive_outbound {
     if (!informational(?items[0], 1, false) || informational(?items[0], 1, true)) { ret 6; }
     ret 0;
 }
+
+test validate__an_outbound_name_or_value_that_could_split_a_response_is_refused {
+    var items: [2]field.Field;
+    items[0] = named(":status", 7, "200", 3);
+    items[1] = named("x-test", 6, "ok", 2);
+    var block: Block;
+    if (!validate(?items[0], 2, RESPONSE, false, 4096, false, ?block)) { ret 1; }
+    items[1] = named("x-test", 6, "ok\r\nInjected: yes", 17);
+    if (validate(?items[0], 2, RESPONSE, false, 4096, false, ?block)) { ret 2; }
+    items[1] = named("x-test\r\n", 8, "ok", 2);
+    if (validate(?items[0], 2, RESPONSE, false, 4096, false, ?block)) { ret 3; }
+    items[1] = named("x-sum\n", 6, "9", 1);
+    if (validate(?items[1], 1, TRAILERS, false, 4096, false, ?block)) { ret 4; }
+}

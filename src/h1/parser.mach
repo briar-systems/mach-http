@@ -481,12 +481,8 @@ fun parse_field_line(parser: *Parser, trailers: bool) bool {
         fail(parser, field_error(trailers));
         ret false;
     }
-    val name: view.View = view.view(line, colon);
-    if (!field.valid_name(name)) {
-        fail(parser, field_error(trailers));
-        ret false;
-    }
-    var value_start: usize = colon + 1;
+    val name:        view.View = view.view(line, colon);
+    var value_start: usize     = colon + 1;
     for (value_start < length && (line[value_start] == ' ' || line[value_start] == '\t')) {
         value_start = value_start + 1;
     }
@@ -494,11 +490,7 @@ fun parse_field_line(parser: *Parser, trailers: bool) bool {
     for (value_end > value_start && (line[value_end - 1] == ' ' || line[value_end - 1] == '\t')) {
         value_end = value_end - 1;
     }
-    val value: view.View = subview(view.view(line, length), value_start, value_end - value_start);
-    if (!field.valid_value(value)) {
-        fail(parser, field_error(trailers));
-        ret false;
-    }
+    val value: view.View   = subview(view.view(line, length), value_start, value_end - value_start);
     val item:  field.Field = field.Field{name: name, value: value, sensitive: false};
     var added: field.AddStatus;
     if (trailers) { added = field.append_trailer(?parser.parsed.trailers, item); }

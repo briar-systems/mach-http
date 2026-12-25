@@ -654,6 +654,17 @@ test serializer__splitting_and_length_violations_never_reach_the_wire {
         body_offset = body_offset + result.consumed;
     }
     if (result.status != WRITE_ERROR || result.error != ERROR_BODY_LENGTH) { ret 5; }
+
+    # a trailer is read again as it is written, however its block was filled
+    var chunked_item:   field.Field;
+    var chunked_fields: field.Fields = field.init(?chunked_item, 1, field.limits(1, 64, 32, 32));
+    field.append(?chunked_fields, field.Field{name: view.view("Transfer-Encoding", 17),
+        value: view.view("chunked", 7), sensitive: false});
+    if (!init_response(?serializer, message.version_h1(1, 1), method.GET, status.OK,
+        view.view("OK", 2), ?chunked_fields, nil, ?scratch[0], 128)) { ret 10; }
+    if (init_response(?serializer, message.version_h1(1, 1), method.GET, status.OK,
+        view.view("OK", 2), ?chunked_fields, ?bad_fields, ?scratch[0], 128)
+        || serializer.error != ERROR_INVALID_TRAILERS) { ret 11; }
     ret 0;
 }
 
