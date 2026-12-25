@@ -3,6 +3,7 @@
 use http.core.body;
 use http.core.exchange;
 use http.core.field;
+use http.core.head;
 use http.core.message;
 use http.core.method;
 use http.core.records;
@@ -221,7 +222,8 @@ pub rec Settings {
 # every buffer is borrowed from the connection's std.memory.buffers account
 # ---
 # read_bytes:          a request stream's read buffer
-# output_bytes:        a request stream's output buffer, at least the outbound encoded section plus 16
+# output_bytes:        a request stream's output buffer. a head that outgrows it borrows
+#                      what it needs until the transport has taken it
 # critical_bytes:      the read buffer of each of the peer's critical streams
 # encoder_queue_bytes: instructions `insert_qpack` can queue, at least one of the largest
 # decoder_queue_bytes: acknowledgments and cancellations that can wait for the transport
@@ -272,8 +274,7 @@ pub rec StreamMemory {
     string_capacity:    usize;
     scratch:            *u8;
     scratch_capacity:   usize;
-    output:             *u8;
-    output_capacity:    usize;
+    output:             head.Room;
     references:         *u64;
     reference_capacity: usize;
 }
@@ -601,8 +602,7 @@ fun config_valid(configured: Config) bool {
         && configured.initial_streams != 0
         && max_streams(configured) <= records.limit(first_streams(configured))
         && configured.read_bytes != 0
-        && configured.output_bytes >= 16
-        && configured.output_bytes - 16 >= configured.outbound_qpack.max_encoded_section_bytes
+        && configured.output_bytes > OUTPUT_PREFIX
         && configured.inbound_qpack.max_field_count <= (-1)::usize / $size_of(field.Field)
         && configured.outbound_qpack.max_field_count <= (-1)::usize / $size_of(u64)
         && configured.frames.max_frame_payload != 0
@@ -653,7 +653,12 @@ fun request_bytes(configured: Config, index: usize) usize {
     if (index == 2) { ret inbound.max_field_count * $size_of(field.Field); }
     if (index == 3) { ret inbound.max_field_section_bytes; }
     if (index == 4) { ret configured.output_bytes; }
-    if (index == 5) { ret outbound.max_field_count * $size_of(u64); }
+    if (index == 5) {
+        # no source gives a chunk of nothing
+        val references: usize = qpack.section_references(outbound);
+        if (references == 0) { ret $size_of(u64); }
+        ret references * $size_of(u64);
+    }
     ret $size_of(RequestState);
 }
 
@@ -1112,7 +1117,7 @@ fun unbound_memory() StreamMemory {
     ret StreamMemory{read: nil, read_capacity: 0, settings: nil, setting_capacity: 0,
         encoded: nil, encoded_capacity: 0, fields: nil, field_capacity: 0,
         strings: nil, string_capacity: 0, scratch: nil, scratch_capacity: 0,
-        output:  nil, output_capacity: 0, references: nil, reference_capacity: 0};
+        output:  head.room(nil, 0), references: nil, reference_capacity: 0};
 }
 
 # an unclassified peer stream reads one byte at a time into its own record, so
@@ -1381,10 +1386,9 @@ fun acquire_request_memory[T](engine: *Engine[T], stream: *Stream) bool {
     value.field_capacity     = inbound.max_field_count;
     value.strings            = stream.chunks[3].data;
     value.string_capacity    = inbound.max_field_section_bytes;
-    value.output             = stream.chunks[4].data;
-    value.output_capacity    = engine.configured.output_bytes;
+    value.output             = head.room(stream.chunks[4].data, engine.configured.output_bytes);
     value.references         = stream.chunks[5].data::*u64;
-    value.reference_capacity = outbound.max_field_count;
+    value.reference_capacity = qpack.section_references(outbound);
     stream.memory            = value;
     stream.request           = stream.chunks[6].data::*RequestState;
     @stream.request          = fresh;
@@ -1405,21 +1409,52 @@ fun wide_requests(configured: Config, out: *buffers.Request) {
     out[2] = buffer_request(limits.max_encoded_section_bytes, 0, lane);
 }
 
-# the most bytes `source` charges on the stream lane when a request's head
-# outgrows its first buffers, on top of `request_footprint`. 0 when no head can,
-# and for a config or source the buffers cannot come from
-pub fun wide_footprint(source: *buffers.Source, configured: Config) usize {
-    if (source == nil || !config_valid(configured)) { ret 0; }
+# whether a head that is read can outgrow the room its request has at first
+fun widens(configured: Config) bool {
     val room:   qpack.Limits = first_room(configured);
     val limits: qpack.Limits = configured.inbound_qpack;
-    if (room.max_field_count == limits.max_field_count
-        && room.max_field_section_bytes == limits.max_field_section_bytes
-        && room.max_encoded_section_bytes == limits.max_encoded_section_bytes) { ret 0; }
-    var requests: [WIDE_BUFFERS]buffers.Request;
-    wide_requests(configured, ?requests[0]);
+    ret room.max_field_count != limits.max_field_count
+        || room.max_field_section_bytes != limits.max_field_section_bytes
+        || room.max_encoded_section_bytes != limits.max_encoded_section_bytes;
+}
+
+# the most bytes `source` charges on the stream lane for the heads of one request, on
+# top of `request_footprint`: what the head that is read borrows when it outgrows its
+# first buffers, and the head that is sent when it outgrows the output buffer. 0 when
+# neither can, and for a config or source the buffers cannot come from
+pub fun wide_footprint(source: *buffers.Source, configured: Config) usize {
+    if (source == nil || !config_valid(configured)) { ret 0; }
     var total: usize = 0;
-    if (!measured(source, ?requests[0], WIDE_BUFFERS, ?total)) { ret 0; }
+    if (widens(configured)) {
+        var requests: [WIDE_BUFFERS]buffers.Request;
+        wide_requests(configured, ?requests[0]);
+        if (!measured(source, ?requests[0], WIDE_BUFFERS, ?total)) { ret 0; }
+    }
+    val sent: usize = configured.outbound_qpack.max_encoded_section_bytes + OUTPUT_PREFIX;
+    if (sent > configured.output_bytes) {
+        var request: buffers.Request = buffer_request(sent, 0, configured.stream_lane);
+        if (!measured(source, ?request, 1, ?total)) { ret 0; }
+    }
     ret total;
+}
+
+# room in a stream's output for `bytes`. a refusal registers nothing: a response whose
+# head finds no room is answered with a shorter one, which has the stream's own
+fun fit_output[T](engine: *Engine[T], stream: *Stream, bytes: usize) bool {
+    if (head.fits(?stream.memory.output, bytes)) { ret true; }
+    val got: buffers.Acquired = buffers.source_acquire(engine.source, engine.account,
+        buffer_request(bytes, 0, engine.configured.stream_lane), false);
+    if (!granted(got)) { ret false; }
+    head.borrow(?stream.memory.output, got.chunk, bytes);
+    ret true;
+}
+
+# the output has left, or is not to be sent
+fun release_output[T](engine: *Engine[T], stream: *Stream) {
+    var chunk: buffers.Chunk;
+    stream.output_length = 0;
+    stream.output_offset = 0;
+    if (head.vacate(?stream.memory.output, ?chunk)) { release_chunk[T](engine, chunk); }
 }
 
 # finds the trailers of a stream room beside its head, which stays where it was
@@ -1493,6 +1528,7 @@ fun release_section[T](engine: *Engine[T], stream: *Stream) {
 fun release_stream_memory[T](engine: *Engine[T], stream: *Stream) {
     if (!stream.memory_held) { ret; }
     release_section[T](engine, stream);
+    release_output[T](engine, stream);
     if (stream.request != nil && stream.request.wide_held) {
         release_chunk[T](engine, stream.request.wide[1]);
         release_chunk[T](engine, stream.request.wide[0]);
@@ -3078,34 +3114,124 @@ fun encode_frame_header(typ: u64, length: usize,
 }
 
 fun outbound_header_kind[T](engine: *Engine[T], stream: *Stream,
-    items: *field.Field, count: usize) u8 {
+    outbound: *section.Outbound) u8 {
     if (stream.initial_headers_sent)           { ret HEADER_TRAILERS; }
     if (engine.role == CLIENT && stream.local) { ret HEADER_REQUEST; }
     if (engine.role == SERVER && !stream.local) {
-        if (section.informational(items, count, false)) { ret HEADER_INFORMATIONAL; }
+        if (section.interim(outbound)) { ret HEADER_INFORMATIONAL; }
         ret HEADER_RESPONSE;
     }
     ret 0;
 }
 
+# offers a section whose pseudo-fields are among its items: a request's head, a
+# response's, or trailers
+# ---
+# [T]:             the context of the transport
+# engine:          the engine
+# id:              the stream it goes on
+# items:           the fields, pseudo-fields first, borrowed for the call alone
+# count:           how many there are
+# end_stream:      whether nothing follows it
+# huffman_strings: whether strings may be huffman coded
+# ret:             OFFER_BLOCKED leaves it to be offered again, OFFER_ERROR is a section
+#                  that cannot be sent, or has no memory, and leaves the stream as it was
 pub fun send_headers[T](engine: *Engine[T], id: u64, items: *field.Field,
     count: usize, end_stream: bool, huffman_strings: bool) Offer {
+    var outbound: section.Outbound = section.listed(items, count);
+    ret send_section[T](engine, id, ?outbound, end_stream, huffman_strings);
+}
+
+# offers the head of a response, final or interim, from the same fields an HTTP/1
+# response is written from. the fields only HTTP/1 has are left out
+# ---
+# [T]:             the context of the transport
+# engine:          the engine
+# id:              the stream of its request
+# code:            its status
+# fields:          its fields, borrowed for the call alone
+# end_stream:      whether neither a body nor trailers follow
+# huffman_strings: whether strings may be huffman coded
+# ret:             as `send_headers`
+pub fun send_response[T](engine: *Engine[T], id: u64, code: status.Status,
+    fields: *field.Fields, end_stream: bool, huffman_strings: bool) Offer {
+    var outbound: section.Outbound = section.response(code, fields);
+    ret send_section[T](engine, id, ?outbound, end_stream, huffman_strings);
+}
+
+# the longest frame header, written in front of a payload already in the output
+val OUTPUT_PREFIX: usize = 16;
+
+# encodes a section into a stream's output, behind the room for its frame's header
+# ---
+# [T]:             the context of the transport
+# engine:          the engine
+# id:              the stream's id
+# stream:          the stream, whose output fits it
+# outbound:        a valid section
+# huffman_strings: whether strings may be huffman coded
+# ret:             the bytes it took, or 0 when it is past the QPACK limits
+fun encode_section[T](engine: *Engine[T], id: u64, stream: *Stream,
+    outbound: *section.Outbound, huffman_strings: bool) usize {
+    var encoder: qpack.FieldEncoder;
+    if (!qpack.field_encoder_init(?encoder, ?engine.outbound_table,
+        ?engine.outbound_sections, id,
+        ?stream.memory.output.data[OUTPUT_PREFIX], stream.memory.output.capacity - OUTPUT_PREFIX,
+        stream.memory.references, stream.memory.reference_capacity,
+        engine.outbound_limits)) { ret 0; }
+    var digits:  [3]u8;
+    var written: bool = outbound.status == 0
+        || qpack.field_encoder_field(?encoder, section.status_field(outbound.status, ?digits),
+        huffman_strings).ok;
+    var i: usize = 0;
+    for (written && i < outbound.count) {
+        written = !section.carries(outbound, i)
+            || qpack.field_encoder_field(?encoder, outbound.items[i], huffman_strings).ok;
+        i = i + 1;
+    }
+    if (!written) {
+        qpack.field_encoder_abort(?encoder);
+        ret 0;
+    }
+    val encoded: qpack.Encode = qpack.field_encoder_finish(?encoder);
+    if (!encoded.ok) { ret 0; }
+    ret encoded.written;
+}
+
+# puts a frame's header in front of a payload that stands OUTPUT_PREFIX into a
+# stream's output, and closes the gap
+# ---
+# stream: the stream
+# typ:    the frame's type
+# length: the bytes of its payload
+# ret:    the bytes of the frame
+fun frame_output(stream: *Stream, typ: u64, length: usize) usize {
+    val output:        *u8   = stream.memory.output.data;
+    var prefix:        [OUTPUT_PREFIX]u8;
+    val prefix_length: usize = encode_frame_header(typ, length, ?prefix[0], OUTPUT_PREFIX);
+    memory.raw_move(?output[prefix_length], ?output[OUTPUT_PREFIX], length);
+    memory.raw_copy(output, ?prefix[0], prefix_length);
+    ret prefix_length + length;
+}
+
+fun send_section[T](engine: *Engine[T], id: u64, outbound: *section.Outbound,
+    end_stream: bool, huffman_strings: bool) Offer {
     val stream: *Stream = stream_for[T](engine, id);
     if (engine == nil || !engine.initialized || !engine.peer_settings_received
         || stream == nil || stream.kind != STREAM_REQUEST || !stream_writable(stream)
         || stream.output_length != 0 || stream.output_end_stream
-        || (items == nil && count != 0) || stream.trailers_sent) {
+        || (outbound.items == nil && outbound.count != 0) || stream.trailers_sent) {
         ret Offer{status: OFFER_BLOCKED, consumed: 0, produced: 0,
             stream_id: id, error: ERROR_STATE};
     }
-    val kind:    u8    = outbound_header_kind[T](engine, stream, items, count);
+    val kind:    u8    = outbound_header_kind[T](engine, stream, outbound);
     var block:   HeaderBlock;
     var maximum: usize = engine.configured.outbound_qpack.max_field_section_bytes;
     if (engine.peer.max_field_section_size < maximum) {
         maximum = engine.peer.max_field_section_size;
     }
-    if (kind == 0 || !section.validate(items, count, kind,
-        engine.peer.enable_connect_protocol, maximum, false, ?block)
+    if (kind == 0 || !section.validate_outbound(outbound, kind,
+        engine.peer.enable_connect_protocol, maximum, ?block)
         || (kind == HEADER_INFORMATIONAL && end_stream)
         || (kind == HEADER_TRAILERS && !end_stream)
         || (end_stream && block.has_content_length && block.content_length != 0
@@ -3128,42 +3254,21 @@ pub fun send_headers[T](engine: *Engine[T], id: u64, items: *field.Field,
         ret Offer{status: OFFER_ERROR, consumed: 0, produced: 0,
             stream_id: id, error: ERROR_LIMIT};
     }
-    var encoder:          qpack.FieldEncoder;
-    val encoded_output:   *u8   = ?stream.memory.output[16];
-    val encoded_capacity: usize = stream.memory.output_capacity - 16;
-    if (!qpack.field_encoder_init(?encoder, ?engine.outbound_table,
-        ?engine.outbound_sections, id, encoded_output, encoded_capacity,
-        stream.memory.references, stream.memory.reference_capacity,
-        engine.outbound_limits)) {
+    var bytes: usize = section.encoded_bytes(block.bytes);
+    if (bytes > engine.outbound_limits.max_encoded_section_bytes) {
+        bytes = engine.outbound_limits.max_encoded_section_bytes;
+    }
+    if (!fit_output[T](engine, stream, bytes + OUTPUT_PREFIX)) {
+        ret Offer{status: OFFER_ERROR, consumed: 0, produced: 0,
+            stream_id: id, error: ERROR_MEMORY};
+    }
+    val encoded: usize = encode_section[T](engine, id, stream, outbound, huffman_strings);
+    if (encoded == 0) {
+        release_output[T](engine, stream);
         ret Offer{status: OFFER_ERROR, consumed: 0, produced: 0,
             stream_id: id, error: ERROR_QPACK};
     }
-    var i: usize = 0;
-    for (i < count) {
-        if (!qpack.field_encoder_field(?encoder, items[i], huffman_strings).ok) {
-            qpack.field_encoder_abort(?encoder);
-            ret Offer{status: OFFER_ERROR, consumed: 0, produced: 0,
-                stream_id: id, error: ERROR_QPACK};
-        }
-        i = i + 1;
-    }
-    val encoded: qpack.Encode = qpack.field_encoder_finish(?encoder);
-    if (!encoded.ok) {
-        ret Offer{status: OFFER_ERROR, consumed: 0, produced: 0,
-            stream_id: id, error: ERROR_QPACK};
-    }
-    var prefix:        [16]u8;
-    val prefix_length: usize = encode_frame_header(frame.FRAME_HEADERS,
-        encoded.written, ?prefix[0], 16);
-    if (prefix_length == 0
-        || encoded.written > stream.memory.output_capacity - prefix_length) {
-        ret Offer{status: OFFER_ERROR, consumed: 0, produced: 0,
-            stream_id: id, error: ERROR_LIMIT};
-    }
-    memory.raw_move(?stream.memory.output[prefix_length], encoded_output,
-        encoded.written);
-    memory.raw_copy(stream.memory.output, ?prefix[0], prefix_length);
-    stream.output_length     = prefix_length + encoded.written;
+    stream.output_length     = frame_output(stream, frame.FRAME_HEADERS, encoded);
     stream.output_offset     = 0;
     stream.output_end_stream = end_stream;
     if (kind == HEADER_INFORMATIONAL) {
@@ -3181,7 +3286,7 @@ pub fun send_headers[T](engine: *Engine[T], id: u64, items: *field.Field,
     }
     engine.output_streams = engine.output_streams + 1;
     wake_stream[T](engine, stream);
-    ret Offer{status: OFFER_OUTPUT, consumed: count,
+    ret Offer{status: OFFER_OUTPUT, consumed: outbound.count,
         produced: stream.output_length, stream_id: id, error: ERROR_NONE};
 }
 
@@ -3198,8 +3303,8 @@ pub fun offer_data[T](engine: *Engine[T], id: u64, input: *u8,
     }
     var take:   usize       = length;
     val limits: body.Limits = outbound_body_limits[T](engine);
-    if (take > stream.memory.output_capacity - 16) {
-        take = stream.memory.output_capacity - 16;
+    if (take > stream.memory.output.capacity - OUTPUT_PREFIX) {
+        take = stream.memory.output.capacity - OUTPUT_PREFIX;
     }
     if (engine.configured.frames.max_frame_payload < take::u64) {
         take = engine.configured.frames.max_frame_payload::usize;
@@ -3227,16 +3332,16 @@ pub fun offer_data[T](engine: *Engine[T], id: u64, input: *u8,
         ret Offer{status: OFFER_BLOCKED, consumed: 0, produced: 0,
             stream_id: id, error: ERROR_LIMIT};
     }
-    var prefix:        [16]u8;
+    var prefix:        [OUTPUT_PREFIX]u8;
     val prefix_length: usize = encode_frame_header(frame.FRAME_DATA,
-        take, ?prefix[0], 16);
-    if (prefix_length == 0 || take > stream.memory.output_capacity - prefix_length) {
+        take, ?prefix[0], OUTPUT_PREFIX);
+    if (prefix_length == 0 || take > stream.memory.output.capacity - prefix_length) {
         ret Offer{status: OFFER_ERROR, consumed: 0, produced: 0,
             stream_id: id, error: ERROR_LIMIT};
     }
-    memory.raw_copy(stream.memory.output, ?prefix[0], prefix_length);
+    memory.raw_copy(stream.memory.output.data, ?prefix[0], prefix_length);
     if (take != 0) {
-        memory.raw_copy(?stream.memory.output[prefix_length], input, take);
+        memory.raw_copy(?stream.memory.output.data[prefix_length], input, take);
     }
     stream.output_length        = prefix_length + take;
     stream.output_offset        = 0;
@@ -3256,8 +3361,7 @@ pub fun offer_data[T](engine: *Engine[T], id: u64, input: *u8,
 # a server, whose response is no longer wanted. a server may stop a request it has
 # answered (rfc 9114 section 4.1), so a client drops the rest and reads on
 fun output_stopped[T](engine: *Engine[T], stream: *Stream) Event {
-    stream.output_length     = 0;
-    stream.output_offset     = 0;
+    release_output[T](engine, stream);
     stream.output_end_stream = false;
     if (engine.output_streams != 0) { engine.output_streams = engine.output_streams - 1; }
     if (engine.role == SERVER) {
@@ -3281,7 +3385,7 @@ fun flush_request_output[T](engine: *Engine[T], stream: *Stream) Event {
     if (stream.output_offset < stream.output_length) {
         val available: usize          = stream.output_length - stream.output_offset;
         val written:   TransportWrite = engine.transport.write(engine.transport.context,
-            stream.transport_stream, ?stream.memory.output[stream.output_offset],
+            stream.transport_stream, ?stream.memory.output.data[stream.output_offset],
             available);
         if (!transport_status(written.status) || written.count > available
             || (written.count != 0 && written.status != TRANSPORT_OK)
@@ -3300,8 +3404,7 @@ fun flush_request_output[T](engine: *Engine[T], stream: *Stream) Event {
         if (stream.output_offset != stream.output_length) {
             ret base_event[T](engine, EVENT_NONE);
         }
-        stream.output_length = 0;
-        stream.output_offset = 0;
+        release_output[T](engine, stream);
     }
     if (stream.output_end_stream) {
         val finished: TransportOperation = engine.transport.finish(
@@ -7226,5 +7329,52 @@ test request__uppercase_name_malformed {
     if (length == 0 || peer_stream(?fixture, 0, ?bytes[0], length, true) == nil) { ret 2; }
     val failed: Event = drive(?fixture, EVENT_STREAM_ERROR, 64);
     if (failed.kind != EVENT_STREAM_ERROR || failed.stream_id != 0) { ret 3; }
+    ret 0;
+}
+
+test send_response__a_long_head_borrows_until_it_has_left {
+    var fixture:    Fixture;
+    var storage:    ExchangeMemory;
+    var configured: Config = test_config();
+    configured.output_bytes                             = 128;
+    configured.outbound_qpack.max_field_bytes           = 800;
+    configured.outbound_qpack.max_field_section_bytes   = 960;
+    configured.outbound_qpack.max_encoded_section_bytes = 960;
+    if (!make_fixture(?fixture, SERVER, configured)
+        || server_handshake(?fixture).kind != EVENT_SETTINGS) { ret 1; }
+    val wire: *TestWire = taken_request(?fixture, ?storage);
+    if (wire == nil || wide_footprint(?fixture.source, configured) != round16(960 + 16)) { ret 2; }
+    val stream: *Stream = stream_for[TestTransport](?fixture.engine, 0);
+    val held:   usize   = fixture.account.used[0];
+    var text:   [600]u8;
+    var items:  [2]field.Field;
+    memory.raw_fill(?text[0], 'v', 600);
+    var fields: field.Fields = field.init(?items[0], 2, field.limits(2, 960, 64, 800));
+    field.append(?fields, named("Connection", 10, "close", 5));
+    field.append(?fields, field.Field{name: view.view("X-Long", 6), value: view.view(?text[0], 600)});
+
+    # with no memory for it the stream is left as it was, and takes a shorter one
+    fixture.account.budgets[0] = held;
+    val refused: Offer = send_response[TestTransport](?fixture.engine, 0, status.OK, ?fields, true,
+        false);
+    if (refused.status != OFFER_ERROR || refused.error != ERROR_MEMORY
+        || fixture.engine.state != OPEN || stream.initial_headers_sent
+        || fixture.account.used[0] != held) { ret 3; }
+    fixture.account.budgets[0] = 1 << 25;
+
+    wire.output_length = 0;
+    val sent: Offer = send_response[TestTransport](?fixture.engine, 0, status.OK, ?fields, false,
+        false);
+    # its frame's header, two bytes of prefix, the status, and the name and value
+    if (sent.status != OFFER_OUTPUT || sent.produced != 3 + 2 + 1 + 7 + 3 + 600
+        || fixture.account.used[0] <= held) { ret 4; }
+    drive(?fixture, EVENT_STREAM_END, 16);
+    if (wire.output_length != sent.produced || stream.output_length != 0
+        || stream.memory.output.borrowed || fixture.account.used[0] != held) { ret 5; }
+
+    # and what follows goes through the stream's own output again
+    val body: Offer = offer_data[TestTransport](?fixture.engine, 0, ?text[0], 600, true);
+    if (body.status != OFFER_PARTIAL || body.consumed != 128 - 16
+        || fixture.account.used[0] != held) { ret 6; }
     ret 0;
 }

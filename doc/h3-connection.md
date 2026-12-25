@@ -110,8 +110,9 @@ Everything else is borrowed from the account. `Config` sizes it:
 | Memory | Size | Held | Lane |
 | --- | --- | --- | --- |
 | stream records and the index | `initial_streams` records at first, then doubling | from `init` until `destroy`, growing up to `max_requests + max_peer_unidirectional` | `connection_lane` |
-| request set | `read_bytes`, `output_bytes`, and the encoded section, fields and strings that a head has room for at first, references from the QPACK limits, and the stream's request state | from stream allocation until `release_stream`, or until `destroy` if it was never released | `stream_lane` |
+| request set | `read_bytes`, `output_bytes`, and the encoded section, fields and strings that a head has room for at first, references from the outbound QPACK limits where they allow a dynamic table, and the stream's request state | from stream allocation until `release_stream`, or until `destroy` if it was never released | `stream_lane` |
 | a longer head | the fields and strings that the inbound QPACK limits allow, and the encoded section | from the head that needs them until `release_stream`, the encoded section until it is decoded | `stream_lane` |
+| a longer head to send | what it takes, up to `outbound_qpack.max_encoded_section_bytes`, where that is more than `output_bytes` | until the transport has taken it | `stream_lane` |
 | dynamic table, one per direction | `max_table_capacity` bytes twice, an entry per 32 of them, and `max_outstanding_sections` sections with `max_references` references | while the table has an entry or a section is outstanding | `connection_lane` |
 | the peer's control stream | `critical_bytes`, and `frames.max_settings` settings until SETTINGS arrived | from input arriving until all of it is parsed | `connection_lane` |
 | the peer's QPACK encoder stream | `critical_bytes`, `max_instruction_bytes`, and twice `max_field_bytes` or `max_table_capacity`, whichever is less | the same, and while an instruction is incomplete | `connection_lane` |
@@ -223,9 +224,9 @@ response or trailers past the limits, and a section longer than
 
 `first_field_count` and `first_section_bytes` are the room a request's decoder has at
 first. A head that needs more borrows buffers as large as the limits, and
-`wide_footprint` is what they are charged at. When the account refuses them the stream
-is reset with H3_REQUEST_REJECTED. Zero, the default, gives every request the largest
-buffers from the start.
+`wide_footprint` is what they are charged at, with what a long head to send borrows.
+When the account refuses them the stream is reset with H3_REQUEST_REJECTED. Zero, the
+default, gives every request the largest buffers from the start.
 
 Common HTTP limits remain independent of QPACK limits. Request, response,
 informational, and trailer regular fields use their own count, byte, name, and value
@@ -352,8 +353,13 @@ generation-matched `http.core.exchange.Exchange`.
 
 ## Output and shutdown
 
-`send_headers` validates and QPACK-encodes one request, informational response, final
-response, or trailer section into the stream output buffer. `offer_data` copies a
+`send_response` takes a response's status and the fields an HTTP/1 response is written
+from, and leaves out the ones only HTTP/1 has. `send_headers` takes a list with the
+pseudo-fields in front, for a request, trailers, or a response that has one. Both
+validate the section and QPACK-encode it into the stream output buffer, or into a chunk
+of its own when it is longer than that. When the account refuses the chunk they return
+`OFFER_ERROR` with `ERROR_MEMORY`, and the stream can be offered a shorter one. How long
+a section may be is for `outbound_qpack` to say. `offer_data` copies a
 bounded DATA prefix. FIN is submitted only after all frame bytes are accepted.
 Dynamic table capacity and literal insertion instructions use the local encoder
 stream and retain references until decoder feedback.

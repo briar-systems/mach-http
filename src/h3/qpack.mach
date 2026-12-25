@@ -891,18 +891,21 @@ fun decode_string(input: *u8, length: usize, offset: usize, prefix: u8,
         next: encoded_length.next + bytes, error: ERROR_NONE};
 }
 
-# `fold` writes the string's ascii lowercase, for field names
+# `fold` writes the string's ascii lowercase, for field names. huffman coding is
+# used where it is asked for and no longer than the string, so a string never takes
+# more than its own octets and its length
 fun encode_string(value: view.View, prefix: u8, pattern: u8, huffman_bit: u8,
-    huffman_enabled: bool, fold: bool, output: *u8, capacity: usize) usize {
+    allow_huffman: bool, fold: bool, output: *u8, capacity: usize) usize {
     if (value.data == nil && value.len != 0) { ret 0; }
     var encoded_length: usize = value.len;
-    if (huffman_enabled && fold) {
+    if (allow_huffman && fold) {
         encoded_length = hpack.huffman_encoded_size_lower(value.data, value.len);
     }
-    or (huffman_enabled) {
+    or (allow_huffman) {
         encoded_length = hpack.huffman_encoded_size(value.data, value.len);
     }
-    if (encoded_length == (-1)::usize) { ret 0; }
+    val huffman_enabled: bool = allow_huffman && encoded_length <= value.len;
+    if (!huffman_enabled) { encoded_length = value.len; }
     var first_pattern: u8 = pattern;
     if (huffman_enabled) { first_pattern = first_pattern | huffman_bit; }
     val first: usize = hpack.encode_integer(encoded_length::u64, prefix,
@@ -1696,6 +1699,13 @@ pub fun field_decoder_cancel(decoder: *FieldDecoder) bool {
 
 val FIELD_PREFIX_RESERVE: usize = 24;
 
+# the references to the dynamic table one encoded section may hold, which its
+# encoder has to be given room for. without a table there are none
+pub fun section_references(limits: Limits) usize {
+    if (limits.max_table_capacity == 0) { ret 0; }
+    ret limits.max_field_count;
+}
+
 pub fun field_encoder_init(encoder: *FieldEncoder, table: *DynamicTable,
     sections: *Sections, stream_id: u64, output: *u8,
     output_capacity: usize, references: *u64, reference_capacity: usize,
@@ -1705,7 +1715,8 @@ pub fun field_encoder_init(encoder: *FieldEncoder, table: *DynamicTable,
         || table.max_capacity > limits.max_table_capacity
         || !sections_compatible(sections, table, limits)
         || output == nil || output_capacity < FIELD_PREFIX_RESERVE
-        || references == nil || reference_capacity < limits.max_field_count) { ret false; }
+        || reference_capacity < section_references(limits)
+        || (references == nil && reference_capacity != 0)) { ret false; }
     encoder.limits          = limits;
     encoder.table           = table;
     encoder.sections        = sections;

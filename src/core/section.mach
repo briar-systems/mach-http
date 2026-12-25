@@ -17,7 +17,8 @@ pub val TRAILERS:      u8 = 4;
 pub val PUSH:          u8 = 5;
 
 # the validated view of one section. `fields` borrows the caller's or the decoder's
-# array, pseudo-fields come first and regular fields start at `regular_offset`
+# array, pseudo-fields come first and regular fields start at `regular_offset`.
+# `bytes` is its size as RFC 9113 §6.5.2 counts it
 pub rec Block {
     fields:             *field.Field;
     count:              usize;
@@ -30,13 +31,14 @@ pub rec Block {
     status:             u16;
     has_content_length: bool;
     content_length:     u64;
+    bytes:              usize;
 }
 
 pub fun empty() Block {
     ret Block{fields: nil, count: 0, regular_offset: 0,
         method:             view.view(nil, 0), scheme: view.view(nil, 0), path: view.view(nil, 0),
         authority:          view.view(nil, 0), protocol: view.view(nil, 0), status: 0,
-        has_content_length: false, content_length: 0};
+        has_content_length: false, content_length: 0, bytes: 0};
 }
 
 fun same_view(left: view.View, right: view.View) bool {
@@ -97,15 +99,19 @@ fun authority_valid(value: view.View) bool {
     ret true;
 }
 
+# whether only HTTP/1 has a field, whose connection it is about
+fun connection_specific(name: view.View, inbound: bool) bool {
+    ret name_is(name, inbound, "connection", 10)
+        || name_is(name, inbound, "proxy-connection", 16)
+        || name_is(name, inbound, "keep-alive", 10)
+        || name_is(name, inbound, "transfer-encoding", 17)
+        || name_is(name, inbound, "upgrade", 7);
+}
+
 fun regular_field_valid(item: field.Field, inbound: bool) bool {
     # the block walk has already refused a received uppercase name
-    if (!field.valid_name(item.name)
-        || !field.valid_value(item.value)) { ret false; }
-    if (name_is(item.name, inbound, "connection", 10)
-        || name_is(item.name, inbound, "proxy-connection", 16)
-        || name_is(item.name, inbound, "keep-alive", 10)
-        || name_is(item.name, inbound, "transfer-encoding", 17)
-        || name_is(item.name, inbound, "upgrade", 7)) { ret false; }
+    if (!field.valid_name(item.name) || !field.valid_value(item.value)
+        || connection_specific(item.name, inbound)) { ret false; }
     if (name_is(item.name, inbound, "te", 2) && !trailers_value(item.value)) { ret false; }
     ret true;
 }
@@ -138,6 +144,203 @@ fun parse_length(value: view.View, length: *u64) bool {
     ret true;
 }
 
+# a field section on its way out
+#
+# a response's status is a pseudo-field in these versions and none in HTTP/1, so it
+# stands apart from the fields, and every version is handed the same ones. those only
+# HTTP/1 has are left out of it (rfc 9113 section 8.2.2, rfc 9114 section 4.2)
+# ---
+# items:  the fields, with pseudo-fields first where `status` is 0
+# count:  how many there are
+# status: a response's status, or 0 for a section whose items are all of it
+pub rec Outbound {
+    items:  *field.Field;
+    count:  usize;
+    status: status.Status;
+}
+
+# ---
+# items: the fields, pseudo-fields first
+# count: how many there are
+# ret:   the section they are
+pub fun listed(items: *field.Field, count: usize) Outbound {
+    ret Outbound{items: items, count: count, status: 0};
+}
+
+# ---
+# code:   the status, which may be an interim one
+# fields: the response's fields
+# ret:    the section that opens the response
+pub fun response(code: status.Status, fields: *field.Fields) Outbound {
+    ret Outbound{items: fields.items, count: fields.len, status: code};
+}
+
+# the pseudo-field a response's status is sent as
+# ---
+# digits: where its text is written, which has to outlive the field
+pub fun status_field(code: status.Status, digits: *[3]u8) field.Field {
+    digits[0][0] = '0' + ((code / 100) % 10)::u8;
+    digits[0][1] = '0' + ((code / 10) % 10)::u8;
+    digits[0][2] = '0' + (code % 10)::u8;
+    ret field.Field{name: view.view(":status", 7), value: view.view(?digits[0][0], 3),
+        sensitive: false};
+}
+
+# the size a response's section can have when its fields are as long as `limits` lets
+# them be, which is what a protocol's own limit has to be to refuse none of them
+# ---
+# limits: the bounds of the response's fields
+# ret:    the most `Block.bytes` can be, the status included
+pub fun response_bytes(limits: field.Limits) usize {
+    ret limits.max_bytes + 32 * (limits.max_count + 1) + STATUS_BYTES;
+}
+
+# the most bytes a section takes encoded. a field's 32 octets of overhead cover the
+# lengths and indexes it is written with, and the rest is what comes before the first
+# ---
+# bytes: the section's size, as `Block.bytes` has it
+# ret:   the bytes its encoder needs room for
+pub fun encoded_bytes(bytes: usize) usize {
+    ret bytes + ENCODED_PREFIX;
+}
+
+# `:status` and its three digits
+val STATUS_BYTES: usize = 10;
+
+val ENCODED_PREFIX: usize = 32;
+
+# what the fields of a section seen so far say about it
+rec Walk {
+    kind:          u8;
+    maximum:       usize;
+    inbound:       bool;
+    saw_regular:   bool;
+    saw_method:    bool;
+    saw_scheme:    bool;
+    saw_path:      bool;
+    saw_authority: bool;
+    saw_protocol:  bool;
+    saw_status:    bool;
+    saw_host:      bool;
+    host:          view.View;
+}
+
+fun pseudo_field(walk: *Walk, item: *field.Field, block: *Block) bool {
+    val inbound: bool = walk.inbound;
+    if (walk.saw_regular || walk.kind == TRAILERS) { ret false; }
+    if (name_is(item.name, inbound, ":method", 7) && !walk.saw_method) {
+        block.method    = item.value;
+        walk.saw_method = true;
+    }
+    or (name_is(item.name, inbound, ":scheme", 7) && !walk.saw_scheme) {
+        block.scheme    = item.value;
+        walk.saw_scheme = true;
+    }
+    or (name_is(item.name, inbound, ":path", 5) && !walk.saw_path) {
+        block.path    = item.value;
+        walk.saw_path = true;
+    }
+    or (name_is(item.name, inbound, ":authority", 10) && !walk.saw_authority) {
+        block.authority    = item.value;
+        walk.saw_authority = true;
+    }
+    or (name_is(item.name, inbound, ":protocol", 9) && !walk.saw_protocol) {
+        block.protocol    = item.value;
+        walk.saw_protocol = true;
+    }
+    or (name_is(item.name, inbound, ":status", 7) && !walk.saw_status) {
+        block.status = parse_status(item.value);
+        if (block.status == 0) { ret false; }
+        walk.saw_status = true;
+    }
+    or { ret false; }
+    ret true;
+}
+
+# takes the field at `index` of the block's array into account
+fun walk_field(walk: *Walk, item: *field.Field, index: usize, block: *Block) bool {
+    val maximum: usize = walk.maximum;
+    if (item.name.data == nil || item.name.len == 0 || (walk.inbound && !lowercase(item.name))
+        || !field.valid_value(item.value) || item.name.len > maximum
+        || item.value.len > maximum - item.name.len
+        || item.name.len + item.value.len > maximum - block.bytes
+        || 32 > maximum - block.bytes - item.name.len - item.value.len) { ret false; }
+    block.bytes = block.bytes + item.name.len + item.value.len + 32;
+    if (item.name.data[0] == ':') { ret pseudo_field(walk, item, block); }
+
+    if (!walk.saw_regular) {
+        block.regular_offset = index;
+        walk.saw_regular     = true;
+    }
+    if (!regular_field_valid(@item, walk.inbound)
+        || (walk.kind == TRAILERS && !field.allowed_trailer_name(item.name))) { ret false; }
+    if (name_is(item.name, walk.inbound, "host", 4)) {
+        if (walk.saw_host && !same_view(walk.host, item.value)) { ret false; }
+        walk.host     = item.value;
+        walk.saw_host = true;
+    }
+    if (name_is(item.name, walk.inbound, "content-length", 14)) {
+        var parsed_length: u64 = 0;
+        if (!parse_length(item.value, ?parsed_length)
+            || (block.has_content_length
+            && block.content_length != parsed_length)) { ret false; }
+        block.has_content_length = true;
+        block.content_length     = parsed_length;
+    }
+    ret true;
+}
+
+# whether the fields walked make up a whole section of their kind
+fun walk_done(walk: *Walk, connect_enabled: bool, block: *Block) bool {
+    if (walk.kind == REQUEST || walk.kind == PUSH) {
+        if (!walk.saw_method || walk.saw_status
+            || !method.valid_token(block.method, walk.maximum)) { ret false; }
+        val connect: bool = is_name(block.method, "CONNECT", 7);
+        if (connect && walk.saw_protocol) {
+            if (!connect_enabled || !walk.saw_scheme || !walk.saw_path || !walk.saw_authority
+                || !method.valid_token(block.protocol, walk.maximum)
+                || !scheme_valid(block.scheme) || block.path.len == 0
+                || !authority_valid(block.authority)) { ret false; }
+        }
+        or (connect) {
+            if (!walk.saw_authority || walk.saw_scheme || walk.saw_path || walk.saw_protocol
+                || !authority_valid(block.authority)) { ret false; }
+        }
+        or {
+            if (!walk.saw_scheme || !walk.saw_path || walk.saw_protocol
+                || !scheme_valid(block.scheme) || block.path.len == 0
+                || (block.path.data[0] != '/'
+                && !(is_name(block.method, "OPTIONS", 7)
+                && is_name(block.path, "*", 1)))) { ret false; }
+        }
+        if (walk.saw_authority && !authority_valid(block.authority)) { ret false; }
+        if (walk.saw_authority && walk.saw_host
+            && !same_view(block.authority, walk.host)) { ret false; }
+        if (!walk.saw_authority && walk.saw_host) { block.authority = walk.host; }
+        ret true;
+    }
+    if (walk.kind == RESPONSE || walk.kind == INFORMATIONAL) {
+        if (!walk.saw_status || walk.saw_method || walk.saw_scheme || walk.saw_path
+            || walk.saw_authority || walk.saw_protocol || block.status == 101) { ret false; }
+        if (walk.kind == INFORMATIONAL) {
+            ret block.status < 200 && !block.has_content_length;
+        }
+        if (block.status == status.NO_CONTENT && block.has_content_length) { ret false; }
+        ret block.status >= 200;
+    }
+    ret !walk.saw_method && !walk.saw_scheme && !walk.saw_path
+        && !walk.saw_authority && !walk.saw_protocol && !walk.saw_status;
+}
+
+fun open_block(items: *field.Field, count: usize, block: *Block) bool {
+    if (block == nil || (items == nil && count != 0)) { ret false; }
+    @block               = empty();
+    block.fields         = items;
+    block.count          = count;
+    block.regular_offset = count;
+    ret true;
+}
+
 # validates one field section against RFC 9113 §8 and RFC 9114 §4, which share
 # the rules. `inbound` is a section the peer sent: its names must be lowercase and
 # match exactly, since uppercase is malformed on the wire. an outbound section is
@@ -145,121 +348,56 @@ fun parse_length(value: view.View, length: *u64) bool {
 # lowercase. `maximum_bytes` bounds the section size counted as RFC 9113 §6.5.2
 pub fun validate(items: *field.Field, count: usize, kind: u8,
     connect_enabled: bool, maximum_bytes: usize, inbound: bool, block: *Block) bool {
-    if (block == nil || (items == nil && count != 0)) { ret false; }
-    @block               = empty();
-    block.fields         = items;
-    block.count          = count;
-    block.regular_offset = count;
-    var saw_regular:   bool      = false;
-    var saw_method:    bool      = false;
-    var saw_scheme:    bool      = false;
-    var saw_path:      bool      = false;
-    var saw_authority: bool      = false;
-    var saw_protocol:  bool      = false;
-    var saw_status:    bool      = false;
-    var saw_host:      bool      = false;
-    var host:          view.View = view.view(nil, 0);
-    var bytes:         usize     = 0;
-    var i:             usize     = 0;
+    if (!open_block(items, count, block)) { ret false; }
+    var walk: Walk  = Walk{kind: kind, maximum: maximum_bytes, inbound: inbound};
+    var i:    usize = 0;
     for (i < count) {
-        val item: field.Field = items[i];
-        if (item.name.data == nil || item.name.len == 0 || (inbound && !lowercase(item.name))
-            || !field.valid_value(item.value) || item.name.len > maximum_bytes
-            || item.value.len > maximum_bytes - item.name.len
-            || item.name.len + item.value.len > maximum_bytes - bytes
-            || 32 > maximum_bytes - bytes - item.name.len - item.value.len) { ret false; }
-        bytes = bytes + item.name.len + item.value.len + 32;
-        if (item.name.data[0] == ':') {
-            if (saw_regular || kind == TRAILERS) { ret false; }
-            if (name_is(item.name, inbound, ":method", 7) && !saw_method) {
-                block.method = item.value;
-                saw_method   = true;
-            }
-            or (name_is(item.name, inbound, ":scheme", 7) && !saw_scheme) {
-                block.scheme = item.value;
-                saw_scheme   = true;
-            }
-            or (name_is(item.name, inbound, ":path", 5) && !saw_path) {
-                block.path = item.value;
-                saw_path   = true;
-            }
-            or (name_is(item.name, inbound, ":authority", 10) && !saw_authority) {
-                block.authority = item.value;
-                saw_authority   = true;
-            }
-            or (name_is(item.name, inbound, ":protocol", 9) && !saw_protocol) {
-                block.protocol = item.value;
-                saw_protocol   = true;
-            }
-            or (name_is(item.name, inbound, ":status", 7) && !saw_status) {
-                block.status = parse_status(item.value);
-                if (block.status == 0) { ret false; }
-                saw_status = true;
-            }
-            or { ret false; }
-        }
-        or {
-            if (!saw_regular) {
-                block.regular_offset = i;
-                saw_regular          = true;
-            }
-            if (!regular_field_valid(item, inbound)
-                || (kind == TRAILERS && !field.allowed_trailer_name(item.name))) {
-                ret false;
-            }
-            if (name_is(item.name, inbound, "host", 4)) {
-                if (saw_host && !same_view(host, item.value)) { ret false; }
-                host     = item.value;
-                saw_host = true;
-            }
-            if (name_is(item.name, inbound, "content-length", 14)) {
-                var parsed_length: u64 = 0;
-                if (!parse_length(item.value, ?parsed_length)
-                    || (block.has_content_length
-                    && block.content_length != parsed_length)) { ret false; }
-                block.has_content_length = true;
-                block.content_length     = parsed_length;
-            }
-        }
+        if (!walk_field(?walk, ?items[i], i, block)) { ret false; }
         i = i + 1;
     }
-    if (kind == REQUEST || kind == PUSH) {
-        if (!saw_method || saw_status
-            || !method.valid_token(block.method, maximum_bytes)) { ret false; }
-        val connect: bool = is_name(block.method, "CONNECT", 7);
-        if (connect && saw_protocol) {
-            if (!connect_enabled || !saw_scheme || !saw_path || !saw_authority
-                || !method.valid_token(block.protocol, maximum_bytes)
-                || !scheme_valid(block.scheme) || block.path.len == 0
-                || !authority_valid(block.authority)) { ret false; }
-        }
-        or (connect) {
-            if (!saw_authority || saw_scheme || saw_path || saw_protocol
-                || !authority_valid(block.authority)) { ret false; }
-        }
-        or {
-            if (!saw_scheme || !saw_path || saw_protocol
-                || !scheme_valid(block.scheme) || block.path.len == 0
-                || (block.path.data[0] != '/'
-                && !(is_name(block.method, "OPTIONS", 7)
-                && is_name(block.path, "*", 1)))) { ret false; }
-        }
-        if (saw_authority && !authority_valid(block.authority))             { ret false; }
-        if (saw_authority && saw_host && !same_view(block.authority, host)) { ret false; }
-        if (!saw_authority && saw_host)                                     { block.authority = host; }
-        ret true;
+    ret walk_done(?walk, connect_enabled, block);
+}
+
+# validates a section on its way out, by the same rules
+# ---
+# section:         the section
+# kind:            what it is
+# connect_enabled: whether the peer takes an extended CONNECT
+# maximum_bytes:   the most its size may be
+# block:           what the section holds, once it is valid
+# ret:             whether it may be sent
+pub fun validate_outbound(section: *Outbound, kind: u8, connect_enabled: bool,
+    maximum_bytes: usize, block: *Block) bool {
+    if (section.status == 0) {
+        ret validate(section.items, section.count, kind, connect_enabled, maximum_bytes, false,
+            block);
     }
-    if (kind == RESPONSE || kind == INFORMATIONAL) {
-        if (!saw_status || saw_method || saw_scheme || saw_path
-            || saw_authority || saw_protocol || block.status == 101) { ret false; }
-        if (kind == INFORMATIONAL) {
-            ret block.status < 200 && !block.has_content_length;
-        }
-        if (block.status == status.NO_CONTENT && block.has_content_length) { ret false; }
-        ret block.status >= 200;
+    if (!open_block(section.items, section.count, block)) { ret false; }
+    var walk:   Walk        = Walk{kind: kind, maximum: maximum_bytes, inbound: false};
+    var digits: [3]u8;
+    var lead:   field.Field = status_field(section.status, ?digits);
+    if (!walk_field(?walk, ?lead, 0, block)) { ret false; }
+
+    # a name that opens with a colon would be a second pseudo-field, and there is none
+    # among a response's fields
+    var i: usize = 0;
+    for (i < section.count) {
+        val item: *field.Field = ?section.items[i];
+        if (!connection_specific(item.name, false)
+            && ((item.name.len != 0 && item.name.data[0] == ':')
+            || !walk_field(?walk, item, i, block))) { ret false; }
+        i = i + 1;
     }
-    ret !saw_method && !saw_scheme && !saw_path
-        && !saw_authority && !saw_protocol && !saw_status;
+    ret walk_done(?walk, connect_enabled, block);
+}
+
+# whether a field of a section is encoded, or left out as one only HTTP/1 has
+# ---
+# section: a valid section
+# index:   which of its fields
+# ret:     whether it is sent
+pub fun carries(section: *Outbound, index: usize) bool {
+    ret section.status == 0 || !connection_specific(section.items[index].name, false);
 }
 
 # the parsed status of the first `:status` field, or 0 when the section has none
@@ -276,6 +414,12 @@ pub fun status_of(items: *field.Field, count: usize, inbound: bool) u16 {
 pub fun informational(items: *field.Field, count: usize, inbound: bool) bool {
     val code: u16 = status_of(items, count, inbound);
     ret code >= 100 && code < 200;
+}
+
+# whether a section on its way out opens an interim response
+pub fun interim(section: *Outbound) bool {
+    if (section.status == 0) { ret informational(section.items, section.count, false); }
+    ret section.status >= 100 && section.status < 200;
 }
 
 #[testing]
@@ -395,4 +539,37 @@ test validate__an_outbound_name_or_value_that_could_split_a_response_is_refused 
     if (validate(?items[0], 2, RESPONSE, false, 4096, false, ?block)) { ret 3; }
     items[1] = named("x-sum\n", 6, "9", 1);
     if (validate(?items[1], 1, TRAILERS, false, 4096, false, ?block)) { ret 4; }
+}
+
+test validate_outbound__a_response_is_its_status_and_fields {
+    var items:  [3]field.Field;
+    var fields: field.Fields = field.init(?items[0], 3, field.limits(3, 256, 64, 64));
+    field.append(?fields, named("Upgrade", 7, "h2c", 3));
+    field.append(?fields, named("Content-Length", 14, "12", 2));
+    var outbound: Outbound = response(status.OK, ?fields);
+    var block:    Block;
+    if (!validate_outbound(?outbound, RESPONSE, false, 256, ?block) || block.status != 200
+        || !block.has_content_length || block.content_length != 12 || interim(?outbound)) { ret 1; }
+    if (carries(?outbound, 0) || !carries(?outbound, 1)
+        || block.bytes != 7 + 3 + 32 + 14 + 2 + 32
+        || encoded_bytes(block.bytes) < block.bytes
+        || response_bytes(field.limits(1, 16, 16, 16)) != block.bytes) { ret 2; }
+
+    # the status counts, and what is left out does not
+    if (validate_outbound(?outbound, RESPONSE, false, block.bytes - 1, ?block)
+        || !validate_outbound(?outbound, RESPONSE, false, 7 + 3 + 32 + 14 + 2 + 32, ?block)) {
+        ret 3;
+    }
+
+    # a listed section is refused what it may not hold, and carries all it does
+    var listed_items: field.Field = named("upgrade", 7, "h2c", 3);
+    var trailing:     Outbound    = listed(?listed_items, 1);
+    if (validate_outbound(?trailing, TRAILERS, false, 256, ?block) || !carries(?trailing, 0)) {
+        ret 4;
+    }
+
+    # a colon in front makes no field of a response
+    items[1] = named(":path", 5, "/", 1);
+    if (validate_outbound(?outbound, RESPONSE, false, 256, ?block)) { ret 5; }
+    ret 0;
 }

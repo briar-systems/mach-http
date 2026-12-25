@@ -43,26 +43,31 @@ pub val ERROR_BODY_FORBIDDEN:   Error = 7;
 pub val ERROR_BODY_LENGTH:      Error = 8;
 pub val ERROR_BODY_POINTER:     Error = 9;
 
+# one message on its way out
+#
+# the head is put together in `scratch` when the message is begun, and is copied out
+# of it by `write`, so the scratch is done with once `phase` is past SERIALIZE_HEAD.
+# trailers are written from their fields, which have to stay as they are until
+# the message is done
 pub rec Serializer {
-    phase:             Phase;
-    plan:              framing.Plan;
-    scratch:           *u8;
-    scratch_capacity:  usize;
-    head_length:       usize;
-    head_offset:       usize;
-    trailer_start:     usize;
-    trailer_length:    usize;
-    trailer_offset:    usize;
-    trailers:          *field.Fields;
-    trailers_prepared: bool;
-    body_written:      u64;
-    chunk_size:        u64;
-    chunk_remaining:   u64;
-    chunk_digits:      usize;
-    control_offset:    usize;
-    chunk_final:       bool;
-    initialized:       bool;
-    error:             Error;
+    phase:            Phase;
+    plan:             framing.Plan;
+    scratch:          *u8;
+    scratch_capacity: usize;
+    head_length:      usize;
+    head_offset:      usize;
+    trailers:         *field.Fields;
+    trailers_checked: bool;
+    trailer_index:    usize;
+    trailer_offset:   usize;
+    body_written:     u64;
+    chunk_size:       u64;
+    chunk_remaining:  u64;
+    chunk_digits:     usize;
+    control_offset:   usize;
+    chunk_final:      bool;
+    initialized:      bool;
+    error:            Error;
 }
 
 pub rec Write {
@@ -143,25 +148,24 @@ fun begin(serializer: *Serializer, scratch: *u8, scratch_capacity: usize,
         serializer.error = ERROR_INVALID_FIELDS;
         ret false;
     }
-    serializer.scratch           = scratch;
-    serializer.scratch_capacity  = scratch_capacity;
-    serializer.head_length       = 0;
-    serializer.head_offset       = 0;
-    serializer.trailer_start     = 0;
-    serializer.trailer_length    = 0;
-    serializer.trailer_offset    = 0;
-    serializer.trailers          = trailers;
-    serializer.trailers_prepared = false;
-    serializer.body_written      = 0;
-    serializer.chunk_size        = 0;
-    serializer.chunk_remaining   = 0;
-    serializer.chunk_digits      = 0;
-    serializer.control_offset    = 0;
-    serializer.chunk_final       = false;
-    serializer.initialized       = false;
-    serializer.error             = ERROR_NONE;
-    serializer.phase             = SERIALIZE_HEAD;
-    serializer.plan              = plan;
+    serializer.scratch          = scratch;
+    serializer.scratch_capacity = scratch_capacity;
+    serializer.head_length      = 0;
+    serializer.head_offset      = 0;
+    serializer.trailers         = trailers;
+    serializer.trailers_checked = false;
+    serializer.trailer_index    = 0;
+    serializer.trailer_offset   = 0;
+    serializer.body_written     = 0;
+    serializer.chunk_size       = 0;
+    serializer.chunk_remaining  = 0;
+    serializer.chunk_digits     = 0;
+    serializer.control_offset   = 0;
+    serializer.chunk_final      = false;
+    serializer.initialized      = false;
+    serializer.error            = ERROR_NONE;
+    serializer.phase            = SERIALIZE_HEAD;
+    serializer.plan             = plan;
     if (plan.error != framing.FRAME_OK) {
         serializer.phase = SERIALIZE_ERROR;
         serializer.error = ERROR_FRAMING;
@@ -191,31 +195,94 @@ fun finish_head(serializer: *Serializer, fields: *field.Fields) bool {
     ret true;
 }
 
-fun prepare_trailers(serializer: *Serializer) bool {
-    if (serializer.trailers_prepared) { ret true; }
-    if (serializer.trailers == nil) {
-        serializer.trailers_prepared = true;
-        ret true;
-    }
-    if (!field.validate(serializer.trailers, serializer.trailers.limits, true)) {
-        serializer.error = ERROR_INVALID_TRAILERS;
-        ret false;
-    }
-    serializer.trailer_start = serializer.head_length;
-    if (!append_fields(serializer, serializer.trailers)) {
-        serializer.error = ERROR_HEAD_LIMIT;
-        ret false;
-    }
-    serializer.trailer_length    = serializer.head_length - serializer.trailer_start;
-    serializer.head_length       = serializer.trailer_start;
-    serializer.trailers_prepared = true;
+# reads the trailers once, when the body has ended and no more are added
+fun check_trailers(serializer: *Serializer) bool {
+    if (!serializer.trailers_checked && serializer.trailers != nil
+        && !field.validate(serializer.trailers, serializer.trailers.limits, true)) { ret false; }
+    serializer.trailers_checked = true;
     ret true;
+}
+
+val SEPARATOR: str = ": ";
+val LINE_END:  str = "\r\n";
+
+# the bytes of a field's line
+fun line_length(item: *field.Field) usize {
+    ret item.name.len + item.value.len + 4;
+}
+
+# the rest of the part of a field's line that `offset` is in
+fun line_rest(item: *field.Field, offset: usize) view.View {
+    var at: usize = offset;
+    if (at < item.name.len) { ret view.view(?item.name.data[at], item.name.len - at); }
+    at = at - item.name.len;
+    if (at < 2) { ret view.view(?SEPARATOR[at], 2 - at); }
+    at = at - 2;
+    if (at < item.value.len) { ret view.view(?item.value.data[at], item.value.len - at); }
+    at = at - item.value.len;
+    ret view.view(?LINE_END[at], 2 - at);
+}
+
+# writes trailers until there are none left or the output is full
+# ---
+# output:   where they go
+# capacity: the bytes it holds
+# ret:      the bytes written
+fun write_trailers(serializer: *Serializer, output: *u8, capacity: usize) usize {
+    var written: usize = 0;
+    for (!trailers_written(serializer) && written < capacity) {
+        val item:   *field.Field = ?serializer.trailers.items[serializer.trailer_index];
+        val rest:   view.View    = line_rest(item, serializer.trailer_offset);
+        var amount: usize        = rest.len;
+        if (amount > capacity - written) { amount = capacity - written; }
+        memory.raw_copy(?output[written], rest.data, amount);
+        written                   = written + amount;
+        serializer.trailer_offset = serializer.trailer_offset + amount;
+
+        if (serializer.trailer_offset == line_length(item)) {
+            serializer.trailer_index  = serializer.trailer_index + 1;
+            serializer.trailer_offset = 0;
+        }
+    }
+    ret written;
+}
+
+fun trailers_written(serializer: *Serializer) bool {
+    ret serializer.trailers == nil || serializer.trailer_index == serializer.trailers.len;
 }
 
 fun trailers_empty(serializer: *Serializer) bool {
     ret serializer.trailers == nil
         || (field.validate(serializer.trailers, serializer.trailers.limits, true)
         && serializer.trailers.len == 0);
+}
+
+# the scratch a request's head takes
+# ---
+# request_method: its method
+# request_target: its target
+# fields:         its fields
+# ret:            the bytes `init_request` writes
+pub fun request_bytes(request_method: method.Method, request_target: target.Target,
+    fields: *field.Fields) usize {
+    # two spaces, the version and the end of the line
+    ret request_method.token.len + request_target.raw.len + 12 + section_bytes(fields);
+}
+
+# the scratch a response's head takes
+# ---
+# reason: its reason phrase
+# fields: its fields
+# ret:    the bytes `init_response` writes
+pub fun response_bytes(reason: view.View, fields: *field.Fields) usize {
+    # the version, the status, two spaces and the end of the line
+    ret reason.len + 15 + section_bytes(fields);
+}
+
+# every field's line, and the empty one that ends them
+fun section_bytes(fields: *field.Fields) usize {
+    if (fields == nil) { ret 0; }
+    ret fields.bytes + 4 * fields.len + 2;
 }
 
 pub fun init_request(serializer: *Serializer, version: message.Version,
@@ -500,8 +567,8 @@ pub fun write(serializer: *Serializer, output: *u8, output_capacity: usize,
             cnt;
         }
         if (serializer.phase == SERIALIZE_FINAL_PREFIX) {
-            if (!prepare_trailers(serializer)) {
-                ret write_fail(serializer, serializer.error, written, consumed);
+            if (!check_trailers(serializer)) {
+                ret write_fail(serializer, ERROR_INVALID_TRAILERS, written, consumed);
             }
             for (serializer.control_offset < 3 && written < output_capacity) {
                 if (serializer.control_offset == 0) { output[written] = '0'; }
@@ -520,19 +587,12 @@ pub fun write(serializer: *Serializer, output: *u8, output_capacity: usize,
             cnt;
         }
         if (serializer.phase == SERIALIZE_TRAILERS) {
-            if (serializer.trailer_offset == serializer.trailer_length) {
-                serializer.phase = SERIALIZE_FINAL_END;
-                cnt;
-            }
-            if (written == output_capacity) {
+            written = written + write_trailers(serializer, ?output[written],
+                output_capacity - written);
+            if (!trailers_written(serializer)) {
                 ret write_result(serializer, WRITE_NEED_OUTPUT, written, consumed);
             }
-            var amount: usize = serializer.trailer_length - serializer.trailer_offset;
-            if (amount > output_capacity - written) { amount = output_capacity - written; }
-            memory.raw_copy(?output[written],
-                ?serializer.scratch[serializer.trailer_start + serializer.trailer_offset], amount);
-            serializer.trailer_offset = serializer.trailer_offset + amount;
-            written                   = written + amount;
+            serializer.phase = SERIALIZE_FINAL_END;
             cnt;
         }
         if (serializer.phase == SERIALIZE_FINAL_END) {
@@ -665,6 +725,29 @@ test serializer__splitting_and_length_violations_never_reach_the_wire {
     if (init_response(?serializer, message.version_h1(1, 1), method.GET, status.OK,
         view.view("OK", 2), ?chunked_fields, ?bad_fields, ?scratch[0], 128)
         || serializer.error != ERROR_INVALID_TRAILERS) { ret 11; }
+    ret 0;
+}
+
+test response_bytes__is_what_the_head_takes {
+    var items:  [2]field.Field;
+    var fields: field.Fields = field.init(?items[0], 2, field.limits(2, 64, 32, 32));
+    field.append(?fields, field.Field{name: view.view("Host", 4), value: view.view("x", 1)});
+    field.append(?fields, field.Field{name: view.view("X-Empty", 7), value: view.view("", 0)});
+    val head: str           = "HTTP/1.1 200 OK\r\nHost: x\r\nX-Empty: \r\n\r\n";
+    val line: target.Target = target.origin(view.view("/x", 2), view.view("/x", 2),
+        view.view(nil, 0));
+    var scratch:    [128]u8;
+    var serializer: Serializer;
+    val answered:   usize = response_bytes(view.view("OK", 2), ?fields);
+    if (answered != str_len(head) || !init_response(?serializer, message.version_h1(1, 1),
+        method.GET, status.OK, view.view("OK", 2), ?fields, nil, ?scratch[0], answered)
+        || serializer.head_length != answered) { ret 1; }
+    if (init_response(?serializer, message.version_h1(1, 1), method.GET, status.OK,
+        view.view("OK", 2), ?fields, nil, ?scratch[0], answered - 1)
+        || serializer.error != ERROR_HEAD_LIMIT) { ret 2; }
+    val asked: usize = request_bytes(method.from_kind(method.GET), line, ?fields);
+    if (!init_request(?serializer, message.version_h1(1, 1), method.from_kind(method.GET), line,
+        ?fields, nil, ?scratch[0], asked) || serializer.head_length != asked) { ret 3; }
     ret 0;
 }
 

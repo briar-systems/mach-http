@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Added
+
+- `send_response` of `h2.connection` and `h3.connection` takes a response's status and the same `field.Fields` that `h1.connection.prepare_response` takes, and leaves out the fields only HTTP/1 has. A host no longer builds a list with a `:status` in front. `section.response_bytes` and `encoded_bytes` tell how large the outbound HPACK and QPACK limits have to be for what a response's own limits allow.
+- `http.core.head` keeps track of where a head is put together. The three connection engines share it.
+
+### Changed
+
+- **Breaking:** a head that is sent takes the memory it needs and no more, over every version. An engine keeps room for a short one and borrows a chunk for a longer one until it has left, so how long it may be is for the limits of its fields alone. HTTP/1 no longer refuses one past `slot_scratch_bytes`, and HTTP/3 takes `outbound_qpack` limits past `output_bytes`. HTTP/2 borrows what each block takes, where it borrowed what the longest could, and no pending entries. `h1.connection.SlotMemory` and `h3.connection.StreamMemory` hold a `head.Room`, and `h2.connection.Engine` has `header_room` for its five fields.
+- An HTTP/3 request borrows no references where `outbound_qpack.max_table_capacity` is 0.
+- `h3.connection.wide_footprint` counts the output of a long head beside what one that is read borrows.
+- HTTP/1 trailers are written from their fields and take no scratch. They have to stay as they are from the end of the body until the message is written.
+- HPACK and QPACK strings are Huffman coded only where that is no longer than the string.
+
 ## [0.31.0] - 2026-12-25
 
 ### Removed
