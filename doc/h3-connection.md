@@ -110,10 +110,11 @@ Everything else is borrowed from the account. `Config` sizes it:
 | Memory | Size | Held | Lane |
 | --- | --- | --- | --- |
 | stream records and the index | `initial_streams` records at first, then doubling | from `init` until `destroy`, growing up to `max_requests + max_peer_unidirectional` | `connection_lane` |
-| request set | `read_bytes`, `output_bytes`, and the encoded section, fields, strings, scratch, and references from the QPACK limits, and the stream's request state | from stream allocation until `release_stream`, or until `destroy` if it was never released | `stream_lane` |
+| request set | `read_bytes`, `output_bytes`, and the encoded section, fields and strings that a head has room for at first, references from the QPACK limits, and the stream's request state | from stream allocation until `release_stream`, or until `destroy` if it was never released | `stream_lane` |
+| a longer head | the fields and strings that the inbound QPACK limits allow, and the encoded section | from the head that needs them until `release_stream`, the encoded section until it is decoded | `stream_lane` |
 | dynamic table, one per direction | `max_table_capacity` bytes twice, an entry per 32 of them, and `max_outstanding_sections` sections with `max_references` references | while the table has an entry or a section is outstanding | `connection_lane` |
 | the peer's control stream | `critical_bytes`, and `frames.max_settings` settings until SETTINGS arrived | from input arriving until all of it is parsed | `connection_lane` |
-| the peer's QPACK encoder stream | `critical_bytes`, `max_instruction_bytes`, and twice `max_field_bytes` | the same, and while an instruction is incomplete | `connection_lane` |
+| the peer's QPACK encoder stream | `critical_bytes`, `max_instruction_bytes`, and twice `max_field_bytes` or `max_table_capacity`, whichever is less | the same, and while an instruction is incomplete | `connection_lane` |
 | the peer's QPACK decoder stream | `critical_bytes` and `max_instruction_bytes` | the same | `connection_lane` |
 | encoder and decoder queue | `encoder_queue_bytes`, `decoder_queue_bytes` | from the 65th queued byte until the transport took them all | `connection_lane` |
 
@@ -212,6 +213,19 @@ until `process` finds the transport done with it. So a host whose transport lets
 peer open more streams than `max_requests` before the ended ones settle sees the
 excess rejected. Up to eight rejected streams settle at a time, and a further one
 waits unread for a round trip.
+
+A request whose head is past the QPACK or message limits costs only its stream. With
+`report_oversized` a server reports it as `EVENT_REQUEST_OVERSIZED` with an empty
+`headers`, and the host binds an exchange to it and answers 431 as it answers any
+request. Otherwise the engine resets the stream with H3_EXCESSIVE_LOAD, as it does a
+response or trailers past the limits, and a section longer than
+`max_encoded_section_bytes` before it is decoded.
+
+`first_field_count` and `first_section_bytes` are the room a request's decoder has at
+first. A head that needs more borrows buffers as large as the limits, and
+`wide_footprint` is what they are charged at. When the account refuses them the stream
+is reset with H3_REQUEST_REJECTED. Zero, the default, gives every request the largest
+buffers from the start.
 
 Common HTTP limits remain independent of QPACK limits. Request, response,
 informational, and trailer regular fields use their own count, byte, name, and value

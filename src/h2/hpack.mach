@@ -871,6 +871,7 @@ fun need_room() Decode {
 # ---
 # reason: the limit it is past, or ERROR_NONE for one that was given up
 fun finish_dropped(decoder: *Decoder, consumed: usize, reason: Error) Decode {
+    decoder.dropping = true;
     val error: Error = drop_block(decoder);
     if (error != ERROR_NONE) { ret decoder_fail(decoder, error, consumed); }
     decoder.finished = true;
@@ -911,8 +912,9 @@ fun drop_string(decoder: *Decoder, offset: usize, used: usize) Dropped {
     ret Dropped{length: length, next: prefix.next + bytes, error: ERROR_NONE};
 }
 
-# reads a block for the table alone. a block this fails on ends the connection,
-# so its inserts go straight into the table
+# reads a block for the table alone. its inserts go straight into the table, so
+# one this fails on leaves the table changed. any failed block ends the
+# connection, and the table with it
 fun drop_block(decoder: *Decoder) Error {
     val table:  *DynamicTable = decoder.table;
     var offset: usize         = 0;
