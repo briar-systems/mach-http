@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- HTTP/3 output that the transport took only in part, saying it is blocked, waits until the stream is writable. It was offered again at once. #332
+
 ## [0.33.3] - 2026-12-26
 
 ### Changed
