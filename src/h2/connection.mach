@@ -1490,6 +1490,8 @@ pub fun init(engine: *Engine, role: Role, connection_transport: *transport.Trans
         || !config_valid(configured) || !memory_valid(refused, configured)
         || read_buffer == nil || read_capacity == 0
         || controls == nil || control_capacity < 4) { ret false; }
+    # a host hands records out again, so nothing of the last connection may be left
+    @engine = Engine{};
     if (!hpack.table_init(?engine.inbound_table, inbound_entries,
         inbound_entry_capacity, inbound_storage, inbound_storage_capacity,
         configured.hpack.max_dynamic_table_bytes, 4096)
@@ -1501,17 +1503,14 @@ pub fun init(engine: *Engine, role: Role, connection_transport: *transport.Trans
         frame.Limits{max_frame_size: configured.local.max_frame_size})
         || !frame.writer_init(?engine.writer,
         frame.Limits{max_frame_size: frame.MAX_FRAME_SIZE})) { ret false; }
-    engine.role                = role;
-    engine.state               = PREFACE;
-    engine.configured          = configured;
-    engine.transport           = connection_transport;
-    engine.scope               = scope;
-    engine.source              = source;
-    engine.account             = account;
-    engine.memory_blocked      = false;
-    engine.memory_budget       = false;
-    engine.refused_memory      = refused;
-    engine.refused_memory.held = false;
+    engine.role           = role;
+    engine.state          = PREFACE;
+    engine.configured     = configured;
+    engine.transport      = connection_transport;
+    engine.scope          = scope;
+    engine.source         = source;
+    engine.account        = account;
+    engine.refused_memory = refused;
     if (!streams.make(?engine.table, $size_of(Stream), first_streams(configured), RESERVES,
         prepare_stream)
         || !granted(streams.grow(?engine.table, source, account, configured.connection_lane,
@@ -1522,87 +1521,33 @@ pub fun init(engine: *Engine, role: Role, connection_transport: *transport.Trans
         engine.lists[kind] = streams.list_make(kind);
         kind               = kind + 1;
     }
-    engine.stream_visits  = 0;
-    engine.active_streams = 0;
-    engine.active_local   = 0;
-    engine.active_remote  = 0;
     if (role == CLIENT) { engine.next_local_stream = 1; }
     or                  { engine.next_local_stream = 2; }
-    engine.last_remote_stream        = 0;
-    engine.next_generation           = 1;
-    engine.peer                      = settings_default();
-    engine.peer_settings_received    = false;
-    engine.local_settings_pending    = false;
-    engine.local_settings_applied    = false;
-    engine.local_initial_window      = 65535;
-    engine.preface_offset            = 0;
-    engine.preface_received          = role == CLIENT;
-    engine.current_header            = frame.Header{length: 0, typ: 0, flags: 0, stream_id: 0};
-    engine.frame_payload             = nil;
-    engine.frame_payload_capacity    = 0;
-    engine.frame_payload_length      = 0;
-    engine.payload_held              = false;
-    engine.payload_wanted            = false;
-    engine.block_held                = false;
-    engine.header_owner              = nil;
-    engine.header_wire_stream        = 0;
-    engine.header_kind               = 0;
-    engine.header_end_stream         = false;
-    engine.header_room               = head.room(nil, 0);
-    engine.header_output_active      = false;
-    engine.header_output_length      = 0;
-    engine.header_output_offset      = 0;
-    engine.header_output_stream      = 0;
-    engine.header_output_wire_stream = 0;
-    engine.header_output_end_stream  = false;
-    engine.header_output_first       = false;
-    engine.header_output_push        = false;
-    engine.header_output_interim     = false;
-    engine.controls                  = controls;
-    engine.control_capacity          = control_capacity;
-    engine.control_head              = 0;
-    engine.control_count             = 0;
-    engine.read_buffer               = read_buffer;
-    engine.read_capacity             = read_capacity;
-    engine.input_length              = 0;
-    engine.input_offset              = 0;
-    engine.input_eof                 = false;
-    engine.peer_closed_reported      = false;
-    engine.read_pending              = false;
-    engine.write_buffer              = nil;
-    engine.write_capacity            = 0;
-    engine.write_held                = false;
-    engine.write_length              = 0;
-    engine.write_offset              = 0;
-    engine.write_pending             = false;
-    engine.held                      = false;
-    engine.held_kind                 = EVENT_NONE;
-    engine.held_stream               = 0;
-    engine.held_headers              = empty_headers();
-    engine.held_data                 = nil;
-    engine.held_length               = 0;
-    engine.held_end_stream           = false;
-    engine.pending_end_stream        = 0;
-    engine.remote_goaway_last        = 0x7fffffff;
-    engine.local_goaway_last         = 0x7fffffff;
-    engine.goaway_received           = false;
-    engine.goaway_sent               = false;
-    engine.final_goaway_sent         = false;
-    engine.graceful                  = false;
-    engine.send_window               = 65535;
-    engine.recv_window               = configured.connection_window_size::i64;
-    engine.consumed_pending          = 0;
-    engine.scheduled_stream          = 0;
-    engine.close_pending             = false;
-    engine.error                     = ERROR_NONE;
-    engine.h2_error                  = H2_NO_ERROR;
-    engine.now                       = now;
-    engine.total_deadline            = deadline.after_optional(now, configured.total_timeout_ns);
-    engine.wait_deadline             = deadline.none();
-    engine.idle_deadline             = deadline.none();
-    engine.header_deadline           = deadline.none();
-    engine.write_deadline            = deadline.none();
-    engine.window_deadline           = deadline.none();
+    engine.next_generation      = 1;
+    engine.peer                 = settings_default();
+    engine.local_initial_window = 65535;
+    engine.preface_received     = role == CLIENT;
+    engine.current_header       = frame.Header{length: 0, typ: 0, flags: 0, stream_id: 0};
+    engine.header_room          = head.room(nil, 0);
+    engine.controls             = controls;
+    engine.control_capacity     = control_capacity;
+    engine.read_buffer          = read_buffer;
+    engine.read_capacity        = read_capacity;
+    engine.held_kind            = EVENT_NONE;
+    engine.held_headers         = empty_headers();
+    engine.remote_goaway_last   = 0x7fffffff;
+    engine.local_goaway_last    = 0x7fffffff;
+    engine.send_window          = 65535;
+    engine.recv_window          = configured.connection_window_size::i64;
+    engine.error                = ERROR_NONE;
+    engine.h2_error             = H2_NO_ERROR;
+    engine.now                  = now;
+    engine.total_deadline       = deadline.after_optional(now, configured.total_timeout_ns);
+    engine.wait_deadline        = deadline.none();
+    engine.idle_deadline        = deadline.none();
+    engine.header_deadline      = deadline.none();
+    engine.write_deadline       = deadline.none();
+    engine.window_deadline      = deadline.none();
     # a server owes nothing until its peer does, and a peer owes its first request promptly
     if (role == SERVER) { engine.wait_deadline = deadline.after(now, configured.header_timeout_ns); }
     or                  { engine.idle_deadline = deadline.after(now, configured.idle_timeout_ns); }
@@ -4014,6 +3959,11 @@ fun make_fixture_on(fixture: *Fixture, role: Role, configured: Config,
 #[testing]
 fun start_engine(fixture: *Fixture, connection: *transport.Transport,
     scope: *cancel.Scope, role: Role, configured: Config) bool {
+    # whatever a released engine left behind, no part of it may reach the next
+    if (!fixture.engine.initialized) {
+        memory.raw_fill(?fixture.engine, 0xAA, $size_of(Engine));
+        fixture.engine.initialized = false;
+    }
     var refused: StreamMemory;
     refused.encoded          = ?fixture.refused_encoded[0];
     refused.encoded_capacity = 4096;
