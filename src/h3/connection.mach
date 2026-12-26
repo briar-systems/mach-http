@@ -168,8 +168,10 @@ pub rec TransportRead {
     error:             u64;
 }
 
-# write copies accepted bytes before returning. it and finish answer
-# TRANSPORT_CANCELLED once the peer asked for no more of the stream
+# write copies accepted bytes before returning. a blocked flag says what stopped
+# it short of the bytes offered, and the stream is reported writable once that
+# has room again. write and finish answer TRANSPORT_CANCELLED once the peer asked
+# for no more of the stream
 pub rec TransportWrite {
     status:             TransportStatus;
     count:              usize;
@@ -3060,6 +3062,10 @@ fun output_stopped[T](engine: *Engine[T], stream: *Stream) Event {
     ret base_event[T](engine, EVENT_NONE);
 }
 
+fun stopped_short(written: TransportWrite) bool {
+    ret written.connection_blocked || written.stream_blocked || written.storage_blocked;
+}
+
 # a blocked write parks the output until the transport reports the stream writable
 fun flush_request_output[T](engine: *Engine[T], stream: *Stream) Event {
     if (!stream.live || stream.kind != STREAM_REQUEST || stream_terminal(stream)
@@ -3086,7 +3092,9 @@ fun flush_request_output[T](engine: *Engine[T], stream: *Stream) Event {
         }
         stream.output_offset = stream.output_offset + written.count;
         if (stream.output_offset != stream.output_length) {
-            ret base_event[T](engine, EVENT_NONE);
+            if (!stopped_short(written)) { ret base_event[T](engine, EVENT_NONE); }
+            stream.write_parked = true;
+            ret base_event[T](engine, EVENT_BLOCKED);
         }
         release_output[T](engine, stream);
     }
@@ -3849,15 +3857,17 @@ val TEST_SIGNALS: usize = 256;
 
 #[testing]
 rec TestTransport {
-    secret:         ^u64;
-    wires:          *TestWire;
-    capacity:       usize;
-    role:           Role;
-    source:         u64;
-    next_bidi:      u64;
-    next_uni:       u64;
-    read_limit:     usize;
-    write_limit:    usize;
+    secret:      ^u64;
+    wires:       *TestWire;
+    capacity:    usize;
+    role:        Role;
+    source:      u64;
+    next_bidi:   u64;
+    next_uni:    u64;
+    read_limit:  usize;
+    write_limit: usize;
+    # a write cut to write_limit says the stream is blocked
+    limit_blocks:   bool;
     opens:          usize;
     accepts:        usize;
     close_calls:    usize;
@@ -4132,7 +4142,7 @@ fun test_write(context: *TestTransport, value: StreamHandle,
         wire.output_length = wire.output_length + count;
     }
     ret TransportWrite{status: TRANSPORT_OK, count: count,
-        connection_blocked: false, stream_blocked: false,
+        connection_blocked: false, stream_blocked: io.limit_blocks && count < length,
         storage_blocked:    false, error: 0};
 }
 
@@ -4317,6 +4327,7 @@ fun reset_io(fixture: *Fixture, role: Role) {
     }
     fixture.io.read_limit     = 0;
     fixture.io.write_limit    = 0;
+    fixture.io.limit_blocks   = false;
     fixture.io.opens          = 0;
     fixture.io.accepts        = 0;
     fixture.io.close_calls    = 0;
@@ -5970,6 +5981,51 @@ test readiness__blocked_output_waits_for_writable {
     }
     # only the accept and readiness polls, never another write
     if (fixture.io.calls != calls + 16 || wire.output_length != 0) { ret 6; }
+    wire_unblock(?fixture.io, wire);
+    i = 0;
+    for (i < 8 && !wire.finished) {
+        process[TestTransport](?fixture.engine);
+        i = i + 1;
+    }
+    if (!wire.finished || !release_stream[TestTransport](?fixture.engine, 0,
+        request.generation)) { ret 7; }
+    ret 0;
+}
+
+test readiness__a_partial_write_that_blocked_waits_for_writable {
+    var fixture: Fixture;
+    if (!make_fixture(?fixture, SERVER, test_config())
+        || server_handshake(?fixture).kind != EVENT_SETTINGS) { ret 1; }
+    var request_bytes:  [16]u8;
+    val request_length: usize     = static_request(?request_bytes[0], 16);
+    val wire:           *TestWire = peer_stream(?fixture, 0, ?request_bytes[0],
+        request_length, true);
+    if (wire == nil) { ret 2; }
+    val request: Event            = drive(?fixture, EVENT_REQUEST_HEADERS, 32);
+    val service: exchange.Service = exchange.Service{ctx: nil, serve: test_service};
+    var storage: ExchangeMemory;
+    if (!make_exchange(?storage, request.generation, 0)
+        || !bind_exchange[TestTransport](?fixture.engine, 0, ?storage.exchange)
+        || !release_event[TestTransport](?fixture.engine, 0, request.generation)
+        || dispatch[TestTransport](?fixture.engine, 0, ?service) != exchange.SERVICE_COMPLETE
+        || drive(?fixture, EVENT_STREAM_END, 32).stream_id != 0) { ret 3; }
+    fixture.io.write_limit  = 1;
+    fixture.io.limit_blocks = true;
+    var response: [1]field.Field;
+    response[0] = field.Field{name: view.view(":status", 7),
+        value: view.view("204", 3), sensitive: false};
+    if (send_headers[TestTransport](?fixture.engine, 0, ?response[0], 1, true,
+        false).status != OFFER_OUTPUT
+        || process[TestTransport](?fixture.engine).kind != EVENT_BLOCKED) { ret 4; }
+    val calls: usize = fixture.io.calls;
+    var i:     usize = 0;
+    for (i < 8) {
+        if (process[TestTransport](?fixture.engine).kind != EVENT_NONE) { ret 5; }
+        i = i + 1;
+    }
+    # one byte went, and no write follows it until the stream is writable
+    if (fixture.io.calls != calls + 16 || wire.output_length != 1) { ret 6; }
+    fixture.io.write_limit = 0;
     wire_unblock(?fixture.io, wire);
     i = 0;
     for (i < 8 && !wire.finished) {
