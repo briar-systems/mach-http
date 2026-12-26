@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.33.2] - 2026-12-25
+
 ### Fixed
 
 - An engine starts the same whatever its record held before. `init` left some fields as the last connection had them, so over HTTP/1.1 one connection that could not send a file straight from disk kept every later one on the same record from doing so. #326
