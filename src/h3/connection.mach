@@ -911,13 +911,13 @@ fun note_moved[T](engine: *Engine[T], stream: *Stream) {
     if (stream.live && stream.kind == STREAM_REQUEST) { list_push[T](engine, LIST_MOVED, stream); }
 }
 
-# the next request stream whose offered output reached the transport, so it can
-# take more or has closed, or that settled what kept it from being released.
+# the next request stream of whose output the transport took something, so it may be
+# able to take more or have closed, or that settled what kept it from being released.
 # NO_STREAM for none. no event reports these, so a host asks here after `process`
 # instead of polling its streams. a response sends one buffer for each offer, so
 # a host with more of a named stream's body offers it at once: until a write is
-# blocked, the transport has nothing to wake it with. each is named once, and
-# never after it is released
+# blocked, the transport has nothing to wake it with. each is named once for
+# what was taken, and never after it is released
 pub fun moved_stream[T](engine: *Engine[T]) u64 {
     if (!has_moved[T](engine)) { ret NO_STREAM; }
     ret list_pop[T](engine, LIST_MOVED).transport_stream.id;
@@ -3095,6 +3095,7 @@ fun flush_request_output[T](engine: *Engine[T], stream: *Stream) Event {
         }
         stream.output_offset = stream.output_offset + written.count;
         if (stream.output_offset != stream.output_length) {
+            note_moved[T](engine, stream);
             if (!stopped_short(written)) { ret base_event[T](engine, EVENT_NONE); }
             stream.write_parked = true;
             ret base_event[T](engine, EVENT_BLOCKED);
@@ -6005,6 +6006,17 @@ test moved_stream__response_fills_transport_in_one_turn {
     wire_unblock(?fixture.io, wire);
     if (process[TestTransport](?fixture.engine).kind != EVENT_NONE
         || moved_stream[TestTransport](?fixture.engine) != 0) { ret 9; }
+    # so is a part of it, though the rest waits
+    wire.output_length      = 0;
+    fixture.io.write_limit  = 10;
+    fixture.io.limit_blocks = true;
+    if (offer_data[TestTransport](?fixture.engine, 0, ?piece[0], 64, false).consumed != 64
+        || process[TestTransport](?fixture.engine).kind != EVENT_BLOCKED
+        || wire.output_length != 10
+        || moved_stream[TestTransport](?fixture.engine) != 0
+        || has_moved[TestTransport](?fixture.engine)
+        || process[TestTransport](?fixture.engine).kind != EVENT_NONE
+        || has_moved[TestTransport](?fixture.engine)) { ret 10; }
     ret 0;
 }
 

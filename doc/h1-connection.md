@@ -66,7 +66,8 @@ scope. The type is distinct from the wall-clock `time.Time`, so a calendar readi
 cannot be passed where a deadline is expected. `request_timeout_ns`,
 `write_timeout_ns` and `total_timeout_ns` may be zero, which arms no such deadline,
 for a host that bounds its exchanges and connections itself. The default sets no
-total. The header and idle timeouts are always armed.
+total. The write deadline runs while a write is in flight, from the `now` given to
+`submit_write`, so it bounds each write and not a whole message. The header and idle timeouts are always armed.
 
 A server owes its peer a request within `header_timeout_ns` whenever no slot is
 live. The request-wait deadline is armed at `init`, since a new connection owes its
