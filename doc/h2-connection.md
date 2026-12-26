@@ -409,7 +409,8 @@ length.
 
 Header blocks may span any number of HEADERS, PUSH_PROMISE, and CONTINUATION frames.
 No control frame can interleave with an outbound continuation sequence. Incoming
-blocks commit their shared HPACK table before HTTP semantic validation, as required
+blocks, those of a promise on a call that is over among them, commit their shared
+HPACK table before HTTP semantic validation, as required
 to keep compression synchronized even when one stream is reset.
 
 The semantic validator is `http.core.section`, shared with the HTTP/3 engine since
@@ -449,7 +450,9 @@ table, so the order is the same. While the set stays unchanged, each period of
 member waits more than one period.
 
 `offer_data` accepts only the selected stream, copies no more than all negotiated
-and configured frame and window limits, and reports partial consumption.
+and configured frame and window limits, and reports partial consumption. An offer of
+nothing but the end of the body needs no window and no turn, so any stream may make it
+once what was staged before has left it room.
 
 ### One write, many frames
 
@@ -466,8 +469,12 @@ unless the room left is less than 256 bytes. Over TLS, a `batch_bytes` that is a
 multiple of the record size fills every record.
 
 Window, state and HPACK effects take hold as each frame is staged. A stream's own half
-closes only when the write that carries its last frame completes, so `moved_stream`
-never names a response that has not left.
+closes only when the write that carries its last frame completes.
+
+`moved_stream` names each stream with a frame in a write of which the transport took
+something, once until it takes more. A host learns from it that a response has left,
+and which of its responses still move. What a write took is not split by stream, so a
+partial write names every stream it carries.
 
 RFC 9113 deprecates the PRIORITY dependency signal and lets an endpoint ignore it.
 The engine therefore keeps no dependency tree. PRIORITY frames and HEADERS priority

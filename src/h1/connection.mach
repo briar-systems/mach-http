@@ -127,7 +127,8 @@ pub val OFFER_ERROR:   OfferStatus = 5;
 # header_timeout_ns:  a server's wait for a request, and for the rest of its head
 # request_timeout_ns: an exchange, until both its messages are over, 0 for no limit
 # idle_timeout_ns:    a connection between requests
-# write_timeout_ns:   a transport write, 0 for no limit
+# write_timeout_ns:   a transport write, from when it starts until the transport took
+#                     some of it, 0 for no limit
 # total_timeout_ns:   the connection's whole life, 0 for no limit
 # linger_timeout_ns:  how long a closing server waits for a peer that sends nothing,
 #                     0 for no linger. one that keeps sending has idle_timeout_ns
@@ -200,7 +201,6 @@ pub rec Slot {
     out_kind:          OutKind;
     header_deadline:   Deadline;
     request_deadline:  Deadline;
-    write_deadline:    Deadline;
 }
 
 pub rec Event {
@@ -270,6 +270,7 @@ pub rec Engine {
     write_slot:         usize;
     write_kind:         OutKind;
     write_token:        transport.Token;
+    write_deadline:     Deadline;
     write_file:         body.FileRange;
     write_reader:       *body.Reader;
     files_refused:      bool;
@@ -510,7 +511,6 @@ fun reset_slot(engine: *Engine, slot: *Slot) {
     slot.out_kind                = OUT_NONE;
     slot.header_deadline.active  = false;
     slot.request_deadline.active = false;
-    slot.write_deadline.active   = false;
 }
 
 # an initialized engine holds no buffer: the read buffer, the write buffer and
@@ -761,6 +761,7 @@ pub fun next_deadline(engine: *Engine) Deadline {
         || engine.state == CLOSING || engine.state == FAILED) { ret result; }
     result = deadline.earlier(result, engine.total_deadline);
     result = deadline.earlier(result, engine.lingering.due);
+    result = deadline.earlier(result, engine.write_deadline);
     if (engine.count == 0) {
         result = deadline.earlier(result, engine.idle_deadline);
         result = deadline.earlier(result, engine.wait_deadline);
@@ -770,7 +771,6 @@ pub fun next_deadline(engine: *Engine) Deadline {
         val slot: *Slot = ?engine.slots[(engine.head + offset) % engine.capacity];
         result = deadline.earlier(result, slot.header_deadline);
         result = deadline.earlier(result, slot.request_deadline);
-        result = deadline.earlier(result, slot.write_deadline);
         offset = offset + 1;
     }
     ret result;
@@ -806,9 +806,9 @@ pub fun tick(engine: *Engine, now: time.Instant) Event {
         val slot:  *Slot = ?engine.slots[index];
         if (deadline.expired(slot.header_deadline, now))  { ret fail(engine, ERROR_HEADER_TIMEOUT); }
         if (deadline.expired(slot.request_deadline, now)) { ret fail(engine, ERROR_REQUEST_TIMEOUT); }
-        if (deadline.expired(slot.write_deadline, now))   { ret fail(engine, ERROR_WRITE_TIMEOUT); }
         offset = offset + 1;
     }
+    if (deadline.expired(engine.write_deadline, now)) { ret fail(engine, ERROR_WRITE_TIMEOUT); }
     ret empty_event(engine, EVENT_NONE);
 }
 
@@ -835,7 +835,6 @@ pub fun enqueue_request(engine: *Engine, version: message.Version,
     slot.out_kind          = OUT_REQUEST;
     slot.upgrade_requested = upgrade_requested(fields);
     slot.close_after       = !slot.serializer.plan.keep_alive;
-    slot.write_deadline    = deadline.after_optional(now, engine.configured.write_timeout_ns);
     ret index;
 }
 
@@ -926,9 +925,6 @@ pub fun prepare_informational(engine: *Engine, index: usize, code: status.Status
         code, reason, fields, nil)) { ret false; }
     slot.serializer_active = true;
     slot.out_kind          = OUT_INFORMATIONAL;
-    if (!slot.write_deadline.active) {
-        slot.write_deadline = deadline.after_optional(now, engine.configured.write_timeout_ns);
-    }
     ret true;
 }
 
@@ -970,9 +966,6 @@ pub fun prepare_response(engine: *Engine, index: usize, code: status.Status,
     slot.tunnel_ready      = slot.serializer.plan.mode == framing.FRAME_TUNNEL
         || code == status.SWITCHING_PROTOCOLS;
     if (!slot.serializer.plan.keep_alive && !slot.tunnel_ready) { slot.close_after = true; }
-    if (!slot.write_deadline.active) {
-        slot.write_deadline = deadline.after_optional(now, engine.configured.write_timeout_ns);
-    }
     ret true;
 }
 
@@ -1134,21 +1127,23 @@ fun lose_output(engine: *Engine) bool {
     var offset: usize = 0;
     for (offset < engine.count) {
         val slot: *Slot = ?engine.slots[(engine.head + offset) % engine.capacity];
-        slot.serializer_active     = false;
-        slot.outbound_complete     = true;
-        slot.close_after           = true;
-        slot.tunnel_ready          = false;
-        slot.write_deadline.active = false;
-        offset                     = offset + 1;
+        slot.serializer_active = false;
+        slot.outbound_complete = true;
+        slot.close_after       = true;
+        slot.tunnel_ready      = false;
+        offset                 = offset + 1;
     }
     engine.state = DRAINING;
     ret true;
 }
 
-# false when nothing was submitted: there is no output, the write failed and with
-# it the engine, or a client lost its output and still reads its response
-pub fun submit_write(engine: *Engine) bool {
-    if (engine == nil || !engine.initialized || engine.write_pending
+# start a write of the output that is staged
+# ---
+# now: when it starts, which `write_timeout_ns` counts from
+# ret: false when nothing was submitted: there is no output, the write failed and with
+#      it the engine, or a client lost its output and still reads its response
+pub fun submit_write(engine: *Engine, now: time.Instant) bool {
+    if (engine == nil || !engine.initialized || engine.write_pending || !deadline.valid_now(now)
         || engine.write_length == 0 || engine.write_offset >= engine.write_length
         || (engine.state != OPEN && engine.state != DRAINING)) { ret false; }
     val context:   usize = engine.slots[engine.write_slot].sequence::usize;
@@ -1167,8 +1162,9 @@ pub fun submit_write(engine: *Engine) bool {
         if (!lose_output(engine))       { fail(engine, ERROR_TRANSPORT); }
         ret false;
     }
-    engine.write_token   = submitted.ok;
-    engine.write_pending = true;
+    engine.write_token    = submitted.ok;
+    engine.write_pending  = true;
+    engine.write_deadline = deadline.after_optional(now, engine.configured.write_timeout_ns);
     ret true;
 }
 
@@ -1185,8 +1181,7 @@ fun mark_outbound(engine: *Engine, index: usize, kind: OutKind) Event {
     if (kind == OUT_INFORMATIONAL) {
         ret slot_event(engine, EVENT_OUTBOUND_INFORMATIONAL, index);
     }
-    slot.outbound_complete     = true;
-    slot.write_deadline.active = false;
+    slot.outbound_complete = true;
     if (slot.inbound_complete)                  { slot.request_deadline.active = false; }
     if (slot.close_after && !slot.tunnel_ready) { engine.state = DRAINING; }
     if (slot.tunnel_ready && slot.inbound_complete) {
@@ -1226,7 +1221,8 @@ pub fun complete_io(engine: *Engine, completion: *transport.Completion,
     val from_file: bool = completion.kind == transport.WRITE && engine.write_reader != nil;
     var file_kept: bool = true;
     if (completion.kind == transport.WRITE) {
-        engine.write_pending = false;
+        engine.write_pending  = false;
+        engine.write_deadline = deadline.none();
         if (from_file) { file_kept = settle_file(engine, completion.count); }
     }
     if (completion.kind == transport.SHUTDOWN_WRITE) { engine.shutdown_pending = false; }
@@ -1633,7 +1629,6 @@ pub fun abandon(engine: *Engine, index: usize, sequence: u64) bool {
     slot.released                = true;
     slot.header_deadline.active  = false;
     slot.request_deadline.active = false;
-    slot.write_deadline.active   = false;
     sweep_done(engine);
     ret true;
 }
@@ -2033,13 +2028,13 @@ fun flush_offer(fixture: *Fixture, index: usize, body: *u8,
         if (offered.status == OFFER_DONE)                               { done = true; }
         if (offered.status == OFFER_BODY && offset == length && !final) { ret true; }
         if (offered.produced != 0) {
-            if (!submit_write(?fixture.engine)) { ret false; }
+            if (!submit_write(?fixture.engine, now)) { ret false; }
             var first: usize = fixture.io.write_length;
             if (partial && first > 1) { first = first / 2; }
             val event: Event = complete_write(fixture, first, now);
             if (event.kind == EVENT_ERROR || event.kind == EVENT_TIMED_OUT) { ret false; }
             if (first < fixture.engine.write_length - fixture.engine.write_offset + first) {
-                if (!submit_write(?fixture.engine)) { ret false; }
+                if (!submit_write(?fixture.engine, now)) { ret false; }
                 val rest:    usize = fixture.io.write_length;
                 val settled: Event = complete_write(fixture, rest, now);
                 if (settled.kind == EVENT_ERROR || settled.kind == EVENT_TIMED_OUT) { ret false; }
@@ -2341,7 +2336,7 @@ fun start_upload(fixture: *Fixture, now: time.Instant) usize {
         view.view("/", 1), view.view(nil, 0)), ?fields, nil, now);
     if (slot == NO_SLOT || !flush_offer(fixture, slot, "part", 4, false, now, false)
         || offer(?fixture.engine, slot, "more", 4, false).status != OFFER_OUTPUT
-        || !submit_write(?fixture.engine)) { ret NO_SLOT; }
+        || !submit_write(?fixture.engine, now)) { ret NO_SLOT; }
     ret slot;
 }
 
@@ -2357,7 +2352,7 @@ test client__failed_write_leaves_response_readable {
         transport.WRITE, 0);
     broken.status = transport.IO_ERROR;
     if (complete_io(?fixture.engine, ?broken, now).kind != EVENT_NONE
-        || fixture.engine.write_length != 0 || submit_write(?fixture.engine)
+        || fixture.engine.write_length != 0 || submit_write(?fixture.engine, now)
         || offer(?fixture.engine, slot, "more", 4, false).status != OFFER_BLOCKED) { ret 3; }
     val reply: str = "HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n";
     if (complete_read(?fixture, reply, false, now).kind != EVENT_RESPONSE_HEADERS
@@ -2601,8 +2596,47 @@ test next_deadline__is_the_one_tick_enforces_first {
         || !prepare_response(?late_write.engine, late_headers.slot, status.NO_CONTENT,
         view.view("No Content", 10), ?no_fields, nil, test_now(100))) { ret 12; }
     late_write.slots[late_headers.slot].request_deadline.at = test_now(200);
-    late_write.slots[late_headers.slot].write_deadline.at   = test_now(125);
-    if (!fires_at(?late_write, 125, ERROR_WRITE_TIMEOUT)) { ret 13; }
+    if (offer(?late_write.engine, late_headers.slot, nil, 0, true).status != OFFER_OUTPUT
+        || !submit_write(?late_write.engine, test_now(105))
+        || !fires_at(?late_write, 135, ERROR_WRITE_TIMEOUT)) { ret 13; }
+    ret 0;
+}
+
+# a response may take longer than `write_timeout_ns` as long as no write of it does, and
+# one that waits for its host has no write to time
+test write_timeout__is_of_one_write {
+    var fixture: Fixture;
+    if (!make_fixture(?fixture, SERVER, 1)) { ret 1; }
+    fixture.engine.configured.request_timeout_ns = 0;
+    fixture.engine.configured.write_timeout_ns   = 20000000000;
+    val headers: Event = complete_read(?fixture,
+        "GET / HTTP/1.1\r\nHost: x\r\n\r\n", false, test_now(100));
+    if (headers.kind != EVENT_REQUEST_HEADERS
+        || process(?fixture.engine, test_now(100)).kind != EVENT_REQUEST_COMPLETE) { ret 2; }
+    var item:   field.Field;
+    var fields: field.Fields = field.init(?item, 1, field.limits(1, 32, 16, 16));
+    field.append(?fields, field.Field{name: view.view("Content-Length", 14),
+        value: view.view("40", 2), sensitive: false});
+    if (!prepare_response(?fixture.engine, headers.slot, status.OK, view.view("OK", 2), ?fields,
+        nil, test_now(100))
+        || !deadline_at(next_deadline(?fixture.engine), 400)) { ret 3; }
+
+    var piece: [10]u8;
+    var at:    i64 = 150;
+    for (at < 190) {
+        if (offer(?fixture.engine, headers.slot, ?piece[0], 10, at == 180).status != OFFER_OUTPUT
+            || !submit_write(?fixture.engine, test_now(at))
+            || !deadline_at(next_deadline(?fixture.engine), at + 20)) { ret 4; }
+        # taking a part is enough
+        if (complete_write(?fixture, 1, test_now(at + 5)).kind != EVENT_NONE
+            || !submit_write(?fixture.engine, test_now(at + 5))
+            || !deadline_at(next_deadline(?fixture.engine), at + 25)) { ret 5; }
+        val settled: Event = complete_write(?fixture, fixture.io.write_length, test_now(at + 10));
+        if (settled.kind == EVENT_TIMED_OUT
+            || !deadline_at(next_deadline(?fixture.engine), 400)) { ret 6; }
+        at = at + 10;
+    }
+    if (!fixture.slots[headers.slot].outbound_complete) { ret 7; }
     ret 0;
 }
 
@@ -2787,7 +2821,7 @@ test memory__idle_borrows_nothing_and_a_request_exactly_its_set {
     val staged: Offer = offer(?fixture.engine, headers.slot, nil, 0, true);
     if (staged.status != OFFER_OUTPUT
         || fixture.account.used[1] != round16(512) + round16(128)) { ret 9; }
-    if (!submit_write(?fixture.engine)
+    if (!submit_write(?fixture.engine, now)
         || complete_write(?fixture, fixture.io.write_length, now).kind != EVENT_OUTBOUND_COMPLETE
         || fixture.account.used[1] != round16(512)) { ret 10; }
     if (!release(?fixture.engine, headers.slot, now) || fixture.account.used[0] != 0) { ret 11; }
@@ -2851,7 +2885,7 @@ test memory__a_refused_read_goes_on_once_the_write_buffer_is_back {
     if (!prepare_response(?fixture.engine, headers.slot, status.NO_CONTENT,
         view.view("No Content", 10), ?no_fields, nil, now)
         || offer(?fixture.engine, headers.slot, nil, 0, true).status != OFFER_OUTPUT
-        || !submit_write(?fixture.engine)) { ret 3; }
+        || !submit_write(?fixture.engine, now)) { ret 3; }
     # consumed input goes back, then the write in flight fills the lane
     if (!submit_read(?fixture.engine) || fixture.engine.read_held) { ret 4; }
     fixture.account.budgets[1] = round16(512);
@@ -3042,7 +3076,7 @@ test rejection__malformed_head_is_answered_then_the_connection_closes {
     if (!prepare_response(?fixture.engine, rejected.slot, status.BAD_REQUEST,
         view.view("Bad Request", 11), rejection_fields(?held), nil, now)) { ret 5; }
     val offered: Offer = offer(?fixture.engine, rejected.slot, nil, 0, true);
-    if (offered.status != OFFER_OUTPUT || !submit_write(?fixture.engine)
+    if (offered.status != OFFER_OUTPUT || !submit_write(?fixture.engine, now)
         || fixture.io.write_length < 26
         || !memory.raw_equal(fixture.io.write_buffer, "HTTP/1.1 400 Bad Request\r\n", 26)) { ret 6; }
     if (complete_write(?fixture, fixture.io.write_length, now).kind != EVENT_OUTBOUND_COMPLETE
@@ -3187,7 +3221,7 @@ fun answer_file(fixture: *Fixture, source: *FileBody, now: time.Instant) bool {
 
     # the head leaves by itself, from the write buffer
     if (offer_file(?fixture.engine, 0, ?source.reader, 30).status != OFFER_OUTPUT
-        || file_pending(?fixture.engine) || !submit_write(?fixture.engine)
+        || file_pending(?fixture.engine) || !submit_write(?fixture.engine, now)
         || fixture.io.file_calls != 0) { ret false; }
     ret complete_write(fixture, fixture.io.write_length, now).kind == EVENT_NONE;
 }
@@ -3200,7 +3234,7 @@ test offer_file__short_writes_continue_and_the_connection_goes_on {
 
     val first: Offer = offer_file(?fixture.engine, 0, ?source.reader, 30);
     if (first.status != OFFER_OUTPUT || first.produced != 30
-        || !submit_write(?fixture.engine) || !file_pending(?fixture.engine)
+        || !submit_write(?fixture.engine, now) || !file_pending(?fixture.engine)
         || fixture.io.file_offset != 100 || fixture.io.write_length != 30) { ret 2; }
     # the file is lent, so nothing may read or close it
     var byte: u8;
@@ -3211,7 +3245,7 @@ test offer_file__short_writes_continue_and_the_connection_goes_on {
         || file_pending(?fixture.engine) || source.position != 110) { ret 4; }
 
     val rest: Offer = offer_file(?fixture.engine, 0, ?source.reader, 1000);
-    if (rest.produced != 30 || !submit_write(?fixture.engine)
+    if (rest.produced != 30 || !submit_write(?fixture.engine, now)
         || fixture.io.file_offset != 110
         || complete_write(?fixture, 30, now).kind != EVENT_NONE) { ret 5; }
 
@@ -3233,10 +3267,10 @@ test offer_file__unsupported_goes_on_with_bytes {
     val now:     time.Instant = test_now(100);
     if (!make_fixture(?fixture, SERVER, 1) || !answer_file(?fixture, ?source, now)) { ret 1; }
     if (offer_file(?fixture.engine, 0, ?source.reader, 10).status != OFFER_OUTPUT
-        || !submit_write(?fixture.engine)
+        || !submit_write(?fixture.engine, now)
         || complete_write(?fixture, 10, now).kind != EVENT_NONE) { ret 2; }
     if (offer_file(?fixture.engine, 0, ?source.reader, 30).status != OFFER_OUTPUT
-        || !submit_write(?fixture.engine)) { ret 3; }
+        || !submit_write(?fixture.engine, now)) { ret 3; }
     var refused: transport.Completion = transport.failed(fixture.io.write_token, transport.WRITE, 0,
         io_error.make(io_error.UNSUPPORTED, io_error.OP_WRITE));
     if (complete_io(?fixture.engine, ?refused, now).kind != EVENT_NONE
@@ -3256,7 +3290,7 @@ test offer_file__failure_returns_the_file {
     val now:    time.Instant = test_now(100);
     if (!make_fixture(?cut, SERVER, 1) || !answer_file(?cut, ?source, now)) { ret 1; }
     if (offer_file(?cut.engine, 0, ?source.reader, 30).status != OFFER_OUTPUT
-        || !submit_write(?cut.engine)) { ret 2; }
+        || !submit_write(?cut.engine, now)) { ret 2; }
     var failed: transport.Completion = transport.failed(cut.io.write_token, transport.WRITE, 0,
         io_error.make(io_error.IO, io_error.OP_WRITE));
     if (complete_io(?cut.engine, ?failed, now).kind != EVENT_ERROR || cut.engine.state != FAILED
@@ -3266,7 +3300,7 @@ test offer_file__failure_returns_the_file {
     var flying: Fixture;
     if (!make_fixture(?flying, SERVER, 1) || !answer_file(?flying, ?source, now)) { ret 4; }
     if (offer_file(?flying.engine, 0, ?source.reader, 30).status != OFFER_OUTPUT
-        || !submit_write(?flying.engine) || !cancel_connection(?flying.engine)
+        || !submit_write(?flying.engine, now) || !cancel_connection(?flying.engine)
         || !file_pending(?flying.engine)) { ret 5; }
     var stopped: transport.Completion = transport.failed(flying.io.write_token, transport.WRITE, 0,
         io_error.make(io_error.CANCELLED, io_error.OP_WRITE));
@@ -3308,7 +3342,7 @@ fun flush_wire(fixture: *Fixture, index: usize, wire: *u8, capacity: usize,
     for (fixture.slots[index].serializer_active) {
         val offered: Offer = offer(?fixture.engine, index, nil, 0, true);
         if (offered.status != OFFER_OUTPUT || offered.produced > capacity - total
-            || !submit_write(?fixture.engine)) { ret 0; }
+            || !submit_write(?fixture.engine, now)) { ret 0; }
         memory.raw_copy(?wire[total], fixture.io.write_buffer, offered.produced);
         total = total + offered.produced;
         if (complete_write(fixture, offered.produced, now).kind == EVENT_ERROR) { ret 0; }

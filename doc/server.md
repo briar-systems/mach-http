@@ -178,7 +178,7 @@ while one that stalls is closed.
 | `response_timeout_ns` | from the end of the request body to the response's first accepted write, and from each write the client accepts to the next, until the response ends |
 | `connection.request_timeout_ns` | the optional absolute cap over a whole exchange, request and response. 0, the default, is none |
 | `connection.idle_timeout_ns` | while a keep-alive connection holds no request |
-| `connection.write_timeout_ns` | optional, from a response head to the end of the response. 0, the default, is none |
+| `connection.write_timeout_ns` | optional, from the start of one transport write until the client accepts some of it. 0, the default, is none |
 | `connection.total_timeout_ns` | optional, over a connection's whole life until a tunnel takes it. 0, the default, is none |
 | `tunnel_timeout_ns` | from a tunnel's handoff, and again from each of its reads or writes that moves bytes, to the next |
 

@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** `submit_write` of the HTTP/1.1 engine takes the time, as the HTTP/2 engine's does. #340
+- `moved_stream` of the HTTP/2 engine names every stream of which a write took something, and not only the ones that closed. That of the HTTP/3 engine also names a stream when the transport took only a part of its output. A host can tell from it which of its requests move. #340
+
+### Fixed
+
+- **`write_timeout_ns` of the HTTP/1.1 engine is the time of one write, as it says.** It ran from the head of a response to its last byte, so a response that took longer was cut though its client was still taking it, and so was one whose host had nothing to send for that long. The same went for a client's request. #340
+- An empty DATA frame that ends an HTTP/2 stream no longer waits for the send window, which it does not count against. The peer waited for the end until it granted more. #341
+- A PUSH_PROMISE on a call that the client has given up is refused, and its header block read for the field table. It failed the connection with `PROTOCOL_ERROR`, and every other call on it. #341
+
 ## [0.34.0] - 2026-12-26
 
 ### Added

@@ -1465,7 +1465,7 @@ fun pump_rejection(conn: *Connection, now: time.Instant) Step {
     val engine: *h1.Engine = ?conn.engine;
     if (engine.write_pending) { ret STEP_BLOCKED; }
     if (engine.write_length != 0) {
-        if (!h1.submit_write(engine)) { ret abort_connection(conn, exchange.CAUSE_TRANSPORT); }
+        if (!h1.submit_write(engine, now)) { ret abort_connection(conn, exchange.CAUSE_TRANSPORT); }
         ret STEP_PROGRESS;
     }
     if (conn.slots[conn.rejected_slot].outbound_complete) {
@@ -1689,7 +1689,7 @@ fun pump_response(conn: *Connection, now: time.Instant) Step {
     val engine: *h1.Engine = ?conn.engine;
     if (engine.write_pending) { ret STEP_BLOCKED; }
     if (engine.write_length != 0) {
-        if (!h1.submit_write(engine)) { ret abort_connection(conn, exchange.CAUSE_TRANSPORT); }
+        if (!h1.submit_write(engine, now)) { ret abort_connection(conn, exchange.CAUSE_TRANSPORT); }
         ret STEP_PROGRESS;
     }
     val slot: *h1.Slot = ?conn.slots[conn.active_slot];
