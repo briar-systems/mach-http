@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.34.0] - 2026-12-26
+
 ### Added
 
 - `method.EXTENDED_CONNECT` is the CONNECT that names a protocol (RFC 8441 and RFC 9220), and `Method.protocol` is that protocol. It has a target with a path, the router takes it where it takes a GET, and its 2xx has no content. It was a plain CONNECT before, whose target may only be an authority, so a request could not hold one. #334
