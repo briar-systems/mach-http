@@ -1392,7 +1392,9 @@ pub fun process(engine: *Engine, now: time.Instant) Event {
         }
         event.body        = nil;
         event.body_length = input_available(engine);
+        # a tunnel may last for hours, and reads into the host's own memory
         if (event.body_length != 0) { event.body = ?engine.read_buffer[engine.input_offset]; }
+        or                          { release_read(engine); }
         ret event;
     }
     if (engine.held_length != 0) {
@@ -2494,7 +2496,22 @@ test client__validates_switching_protocols_fields {
         || process(?fixture.engine, now).kind != EVENT_RESPONSE_COMPLETE) { ret 3; }
     val tunnel: Event = process(?fixture.engine, now);
     if (tunnel.kind != EVENT_TUNNEL || tunnel.body_length != 5
-        || !memory.raw_equal(tunnel.body, "frame", 5)) { ret 4; }
+        || !memory.raw_equal(tunnel.body, "frame", 5) || !fixture.engine.read_held) { ret 4; }
+
+    # with nothing past the upgrade there is nothing to keep a buffer for
+    var silent: Fixture;
+    if (!make_fixture(?silent, CLIENT, 1)) { ret 8; }
+    val silent_index: usize = enqueue_request(?silent.engine, message.version_h1(1, 1),
+        method.from_kind(method.GET), request_target, ?fields, nil, now);
+    if (silent_index == NO_SLOT || !flush_offer(?silent, silent_index, nil, 0, true, now, false)) { ret 9; }
+    val agreed: str = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
+    if (complete_read(?silent, agreed, false, now).kind != EVENT_RESPONSE_HEADERS
+        || process(?silent.engine, now).kind != EVENT_RESPONSE_COMPLETE
+        || !silent.engine.read_held) { ret 10; }
+    val opened: Event = process(?silent.engine, now);
+    if (opened.kind != EVENT_TUNNEL || opened.body_length != 0 || opened.body != nil
+        || silent.engine.read_held) { ret 11; }
+
     var invalid_fixture: Fixture;
     if (!make_fixture(?invalid_fixture, CLIENT, 1)) { ret 5; }
     val invalid_index: usize = enqueue_request(?invalid_fixture.engine, message.version_h1(1, 1),

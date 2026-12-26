@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- An HTTP/1.1 engine lets go of its read buffer when its connection becomes a tunnel and the peer sent nothing past the upgrade. It held the buffer until the tunnel ended. #329
+
 ## [0.33.2] - 2026-12-25
 
 ### Fixed
