@@ -345,8 +345,9 @@ pub fun server(exchange_value: *exchange.Exchange, extended_protocol: view.View,
         extra_bytes     = 10 + 7 + 7 + 9 + 20 + accept.len;
     }
     or {
-        if (request.method.kind != method.CONNECT
-            || !exact(extended_protocol, view.view("websocket", 9))) {
+        if (request.method.kind != method.EXTENDED_CONNECT
+            || !exact(request.method.protocol, view.view("websocket", 9))
+            || !exact(extended_protocol, request.method.protocol)) {
             ret failed(INVALID_METHOD);
         }
         if (field_count(?request.fields, "connection", 10, nil) != 0
@@ -512,8 +513,9 @@ fun extended_test(version: message.Version, generation: u64) i32 {
     var request_trailers: field.Fields = field.init(nil, 0, configured.request_trailers);
     var reader:           body.Reader  = body.empty_reader(generation);
     var request:          message.Request;
-    if (!message.init_request(?request, method.from_kind(method.CONNECT),
-        target.authority(view.view("example.com", 11)), test_metadata(version), request_fields,
+    if (!message.init_request(?request, method.extended_connect(view.view("websocket", 9)),
+        target.origin(view.view("/chat", 5), view.view("/chat", 5), view.view(nil, 0)),
+        test_metadata(version), request_fields,
         request_trailers, ?reader, generation, configured)) { ret 2; }
     var response_items:    [2]field.Field;
     var response_trailers: [1]field.Field;
@@ -525,6 +527,11 @@ fun extended_test(version: message.Version, generation: u64) i32 {
     exchange.init(?exchange_value, ?request, ?response, ?informationals[0], 1,
         ?scope, generation, configured);
     exchange.begin(?exchange_value);
+    # one that asked to speak something else is not a handshake
+    request.method = method.extended_connect(view.view("connect-udp", 11));
+    if (server(?exchange_value, view.view("websocket", 9), view.view("mach", 4), nil,
+        0).status != INVALID_METHOD || response.committed) { ret 5; }
+    request.method = method.extended_connect(view.view("websocket", 9));
     val result: Handshake = server(?exchange_value, view.view("websocket", 9),
         view.view("mach", 4), nil, 0);
     if (result.status != NEGOTIATED || result.wire != version.wire

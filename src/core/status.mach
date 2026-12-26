@@ -81,14 +81,16 @@ pub fun is_final(code: Status) bool {
 pub fun permits_content(method_kind: method.Kind, code: Status) bool {
     if (method_kind == method.HEAD || is_informational(code) || code == NO_CONTENT
         || code == RESET_CONTENT || code == NOT_MODIFIED) { ret false; }
-    if (method_kind == method.CONNECT && code >= 200 && code < 300) { ret false; }
+    if ((method_kind == method.CONNECT || method_kind == method.EXTENDED_CONNECT)
+        && code >= 200 && code < 300) { ret false; }
     ret is_final(code);
 }
 
 test permits_content__bodyless_methods_and_statuses {
     if (permits_content(method.HEAD, OK) || permits_content(method.GET, NO_CONTENT)
         || permits_content(method.GET, RESET_CONTENT) || permits_content(method.GET, NOT_MODIFIED)
-        || permits_content(method.CONNECT, OK) || permits_content(method.GET, CONTINUE)) { ret 1; }
+        || permits_content(method.CONNECT, OK) || permits_content(method.GET, CONTINUE)
+        || permits_content(method.EXTENDED_CONNECT, OK)) { ret 1; }
     if (!permits_content(method.GET, OK) || !permits_content(method.POST, BAD_REQUEST)) { ret 2; }
     ret 0;
 }

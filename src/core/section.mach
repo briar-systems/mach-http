@@ -308,6 +308,7 @@ fun walk_done(walk: *Walk, connect_enabled: bool, block: *Block) bool {
             if (!connect_enabled || !walk.saw_scheme || !walk.saw_path || !walk.saw_authority
                 || !method.valid_token(block.protocol, walk.maximum)
                 || !scheme_valid(block.scheme) || block.path.len == 0
+                || block.path.data[0] != '/'
                 || !authority_valid(block.authority)) { ret false; }
         }
         or (connect) {
@@ -487,6 +488,8 @@ test validate__connect_follows_negotiated_protocol {
     if (validate(?items[0], 5, REQUEST, false, 4096, true, ?block)
         || !validate(?items[0], 5, REQUEST, true, 4096, true, ?block)
         || !same_view(block.protocol, view.view("websocket", 9))) { ret 3; }
+    items[3] = named(":path", 5, "chat", 4);
+    if (validate(?items[0], 5, REQUEST, true, 4096, true, ?block)) { ret 4; }
     ret 0;
 }
 

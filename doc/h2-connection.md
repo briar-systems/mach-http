@@ -229,8 +229,8 @@ moment it is armed, and progress never refreshes it.
 | header block | a HEADERS or PUSH_PROMISE frame header, at `header_timeout_ns` | the block's last frame is handled | `ERROR_HEADER_TIMEOUT` |
 | write | `submit_write`, at `write_timeout_ns` | the write completes | `ERROR_WRITE_TIMEOUT` |
 | connection window | the connection send window is at or below zero while a stream could otherwise send, at `write_timeout_ns` | the window reopens or no stream waits | `ERROR_WRITE_TIMEOUT` |
-| stream request | the stream joins the request list, at `request_timeout_ns` | it leaves the list | the stream alone is reset |
-| stream stall | the stream joins the stall list, at `write_timeout_ns` | it leaves the list | the stream alone is reset |
+| stream request | the stream joins the request list, at `request_timeout_ns` | it leaves the list, or becomes a tunnel | the stream alone is reset |
+| stream stall | the stream joins the stall list, at `write_timeout_ns` | it leaves the list, or becomes a tunnel | the stream alone is reset |
 
 `request_timeout_ns`, `write_timeout_ns` and `total_timeout_ns` may be zero, which arms
 no such deadline, for a host that bounds its exchanges and connections itself. The
@@ -392,6 +392,12 @@ exchange from an exact closed stream generation after initiating cancellation wh
 needed. The caller then owns any pending body completion. The engine cannot address
 the detached exchange, and the stream slot can be released without waiting for that
 completion.
+
+A host that answered a CONNECT with a 2xx ends its exchange and calls `open_tunnel`. The
+engine lets go of the exchange and the stream goes on, with DATA as what the tunnel
+carries. No deadline of a message applies to it from then on, so the host bounds how
+long it may be silent. Flow control applies as before, and `offer_data`, `consume_data`,
+`cancel_stream` and `release_stream` serve the stream as they do any other.
 
 ## Headers and bodies
 

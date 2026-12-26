@@ -2,9 +2,20 @@
 
 ## [Unreleased]
 
+### Added
+
+- `method.EXTENDED_CONNECT` is the CONNECT that names a protocol (RFC 8441 and RFC 9220), and `Method.protocol` is that protocol. It has a target with a path, the router takes it where it takes a GET, and its 2xx has no content. It was a plain CONNECT before, whose target may only be an authority, so a request could not hold one. #334
+- `open_tunnel` on the HTTP/2 and HTTP/3 engines leaves a stream to a tunnel once its exchange has ended. The request and stall timeouts and the body limits of a message no longer apply to it. #334
+- A `transport.Adapter` may have no runtime, for a byte stream that is not a socket's. #334
+
 ### Changed
 
 - HTTP/3 output that the transport took only in part, saying it is blocked, waits until the stream is writable. It was offered again at once. #332
+- `negotiation.server` takes an extended CONNECT by the request's own method and refuses one that asked for a protocol other than `websocket`. #334
+
+### Fixed
+
+- An extended CONNECT whose `:path` does not begin with a slash is malformed, as it is for any other request. #334
 
 ## [0.33.3] - 2026-12-26
 
