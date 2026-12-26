@@ -372,35 +372,40 @@ pub rec Engine {
     refused_memory: StreamMemory;
     lists:          [LIST_COUNT]streams.List;
     # how many streams were looked at, which tests hold against what had to be done
-    stream_visits:             u64;
-    active_streams:            usize;
-    active_local:              usize;
-    active_remote:             usize;
-    next_local_stream:         u32;
-    last_remote_stream:        u32;
-    next_generation:           u64;
-    peer:                      Settings;
-    peer_settings_received:    bool;
-    local_settings_pending:    bool;
-    local_settings_applied:    bool;
-    local_initial_window:      u32;
-    preface_offset:            usize;
-    preface_received:          bool;
-    parser:                    frame.Parser;
-    writer:                    frame.Writer;
-    current_header:            frame.Header;
-    frame_payload:             *u8;
-    frame_payload_capacity:    usize;
-    frame_payload_length:      usize;
-    payload_chunk:             buffers.Chunk;
-    payload_held:              bool;
-    payload_wanted:            bool;
-    block_chunks:              [2]buffers.Chunk;
-    block_held:                bool;
-    header_owner:              *Stream;
-    header_wire_stream:        u32;
-    header_kind:               u8;
-    header_end_stream:         bool;
+    stream_visits:          u64;
+    active_streams:         usize;
+    active_local:           usize;
+    active_remote:          usize;
+    next_local_stream:      u32;
+    last_remote_stream:     u32;
+    next_generation:        u64;
+    peer:                   Settings;
+    peer_settings_received: bool;
+    local_settings_pending: bool;
+    local_settings_applied: bool;
+    local_initial_window:   u32;
+    preface_offset:         usize;
+    preface_received:       bool;
+    parser:                 frame.Parser;
+    writer:                 frame.Writer;
+    current_header:         frame.Header;
+    frame_payload:          *u8;
+    frame_payload_capacity: usize;
+    frame_payload_length:   usize;
+    payload_chunk:          buffers.Chunk;
+    payload_held:           bool;
+    payload_wanted:         bool;
+    block_chunks:           [2]buffers.Chunk;
+    block_held:             bool;
+    # the stream whose header block is being read, by the id the block came under. a block
+    # for a stream that is over has no owner, and is read into `stray` for the table alone
+    header_owner:       *Stream;
+    header_wire_stream: u32;
+    header_kind:        u8;
+    header_end_stream:  bool;
+    stray:              hpack.Decoder;
+    # how many blocks a server still reads for streams that are over
+    late_trailers:             u64;
     inbound_table:             hpack.DynamicTable;
     outbound_table:            hpack.DynamicTable;
     encoder:                   hpack.Encoder;
@@ -965,6 +970,8 @@ fun trailer_room(engine: *Engine, stream: *Stream) bool {
 # none for its fields has the block dropped, and is refused once it has ended.
 # false when the block itself has nowhere to go, since what is lost of it could
 # not be made up
+# ---
+# stream: whose it is, nil for one that is over
 fun widen_block(engine: *Engine, stream: *Stream) bool {
     val limits:   hpack.Limits = engine.configured.hpack;
     var requests: [2]buffers.Request;
@@ -974,6 +981,12 @@ fun widen_block(engine: *Engine, stream: *Stream) bool {
             ?requests[0], 2, ?engine.block_chunks[0], false);
         if (!granted(got)) { ret false; }
         engine.block_held = true;
+    }
+    if (stream == nil) {
+        ret hpack.decoder_widen(?engine.stray, engine.block_chunks[0].data,
+            limits.max_encoded_block_bytes, engine.stray.fields, engine.stray.field_capacity,
+            engine.stray.storage, engine.stray.storage_capacity,
+            engine.block_chunks[1].data::*hpack.Entry, limits.max_header_count);
     }
 
     # trailers get no more room than they had, and a stream that is refused
@@ -1019,6 +1032,24 @@ fun release_block(engine: *Engine) {
     release_chunk(engine, engine.block_chunks[1], engine.configured.connection_lane);
     release_chunk(engine, engine.block_chunks[0], engine.configured.connection_lane);
     engine.block_held = false;
+}
+
+# goes on reading a block without its stream, whose memory goes back
+fun orphan_block(engine: *Engine, stream: *Stream) bool {
+    val memory:  StreamMemory  = engine.refused_memory;
+    var decoder: hpack.Decoder = stream.decoder;
+    var encoded: *u8           = memory.encoded;
+    var room:    usize         = memory.encoded_capacity;
+    if (engine.block_held) {
+        encoded = decoder.encoded;
+        room    = decoder.encoded_capacity;
+    }
+    if (!hpack.decoder_drop(?decoder) || !hpack.decoder_widen(?decoder, encoded, room,
+        memory.fields, memory.field_capacity, memory.strings, memory.string_capacity,
+        memory.pending, memory.pending_capacity)) { ret false; }
+    engine.stray        = decoder;
+    engine.header_owner = nil;
+    ret true;
 }
 
 fun release_stream_memory(engine: *Engine, stream: *Stream) {
@@ -1473,9 +1504,11 @@ fun queue_initial_settings(engine: *Engine) bool {
 # the first record chunk and the index are taken at init, and a refusal fails init.
 # every other stream record and buffer is borrowed on demand
 # ---
-# source:  the buffer source, which must outlive the engine
-# account: the connection's open account on `source`, which must outlive the engine
-# refused: caller storage that decodes a refused header block, never borrowed
+# source:                 the buffer source, which must outlive the engine
+# account:                the connection's open account on `source`, which must outlive the engine
+# refused:                caller storage that decodes a refused header block, never borrowed
+# inbound_entry_capacity: at least one for every 32 bytes of the inbound table, since the
+#                         peer counts on every entry its size has room for
 pub fun init(engine: *Engine, role: Role, connection_transport: *transport.Transport,
     scope: *cancel.Scope, source: *buffers.Source, account: *buffers.Account,
     read_buffer: *u8, read_capacity: usize,
@@ -1491,6 +1524,7 @@ pub fun init(engine: *Engine, role: Role, connection_transport: *transport.Trans
         || scope == nil || scope.root != connection_transport.operation_root
         || !scope_active(scope) || source == nil || account == nil || !account.open
         || !config_valid(configured) || !memory_valid(refused, configured)
+        || inbound_entry_capacity < configured.hpack.max_dynamic_table_bytes / hpack.ENTRY_OVERHEAD
         || read_buffer == nil || read_capacity == 0
         || controls == nil || control_capacity < 4) { ret false; }
     # a host hands records out again, so nothing of the last connection may be left
@@ -1669,6 +1703,12 @@ pub fun open_local(engine: *Engine, bound: *exchange.Exchange) u32 {
     ret id;
 }
 
+# whether neither side has opened a stream of this id yet
+fun unopened(engine: *Engine, id: u32) bool {
+    if (remote_id(engine, id)) { ret id > engine.last_remote_stream; }
+    ret engine.next_local_stream != 0 && id >= engine.next_local_stream;
+}
+
 # whether the stream has no exchange that still runs
 fun exchange_over(stream: *Stream) bool {
     ret stream.exchange == nil || stream.exchange.state == exchange.COMPLETE_STATE
@@ -1709,6 +1749,11 @@ pub fun release_stream(engine: *Engine, id: u32, generation: u64, now: time.Inst
         || stream.generation != generation || stream.state != STREAM_CLOSED
         || (engine.held_stream == id && engine.held_kind != EVENT_DATA)
         || stream.retry_pending || !exchange_over(stream)) { ret false; }
+
+    # a promise's block came under its parent's id, so it is read to its end first
+    if (engine.header_owner == stream
+        && (engine.header_kind == HEADER_PUSH || !orphan_block(engine, stream))) { ret false; }
+
     if (engine.active_streams != 0) { engine.active_streams = engine.active_streams - 1; }
     val owes: bool = stream.owes_reset;
     val owed: u32  = stream.owed_reset;
@@ -2304,10 +2349,7 @@ fun handle_window(engine: *Engine, header: frame.Header) Event {
     }
     val stream: *Stream = stream_for(engine, header.stream_id);
     if (stream == nil) {
-        if ((remote_id(engine, header.stream_id) && header.stream_id > engine.last_remote_stream)
-            || (local_id(engine, header.stream_id)
-            && engine.next_local_stream != 0
-            && header.stream_id >= engine.next_local_stream)) {
+        if (unopened(engine, header.stream_id)) {
             ret fail_connection(engine, ERROR_PROTOCOL, H2_PROTOCOL_ERROR);
         }
         ret event(engine, EVENT_NONE);
@@ -2350,10 +2392,7 @@ fun handle_priority(engine: *Engine, header: frame.Header) Event {
 fun handle_reset(engine: *Engine, header: frame.Header) Event {
     val stream: *Stream = stream_for(engine, header.stream_id);
     if (stream == nil) {
-        if ((remote_id(engine, header.stream_id) && header.stream_id > engine.last_remote_stream)
-            || (local_id(engine, header.stream_id)
-            && engine.next_local_stream != 0
-            && header.stream_id >= engine.next_local_stream)) {
+        if (unopened(engine, header.stream_id)) {
             ret fail_connection(engine, ERROR_PROTOCOL, H2_PROTOCOL_ERROR);
         }
         ret event(engine, EVENT_NONE);
@@ -2406,6 +2445,7 @@ fun new_remote_stream(engine: *Engine, id: u32, state: StreamState, refuse: bool
     if (stream == nil) { stream = allocate_reserve(engine, id, state); }
     if (stream == nil) { ret nil; }
     engine.last_remote_stream = id;
+    engine.late_trailers      = engine.late_trailers + 1;
     if (refused) { stream.pending_reset = H2_REFUSED_STREAM; }
     ret stream;
 }
@@ -2442,17 +2482,50 @@ fun start_decoder(engine: *Engine, stream: *Stream) bool {
     ret stream.pending_reset == H2_NO_ERROR || hpack.decoder_drop(?stream.decoder);
 }
 
+# starts on a block for a stream that is over. the peer may not know that yet, and has
+# counted on what the block does to the table they share. a client has one such block to
+# send for each request it made, its trailers, so one that sends more only makes work
+fun start_stray(engine: *Engine, header: frame.Header) Event {
+    if (engine.role == SERVER) {
+        if (engine.late_trailers == 0) {
+            ret fail_connection(engine, ERROR_LIMIT, H2_ENHANCE_YOUR_CALM);
+        }
+        engine.late_trailers = engine.late_trailers - 1;
+    }
+    val memory:           StreamMemory = engine.refused_memory;
+    val limits:           hpack.Limits = engine.configured.hpack;
+    var encoded_capacity: usize        = memory.encoded_capacity;
+    if (encoded_capacity > limits.max_encoded_block_bytes) {
+        encoded_capacity = limits.max_encoded_block_bytes;
+    }
+    engine.stray = hpack.Decoder{};
+    if (!hpack.decoder_init(?engine.stray, ?engine.inbound_table, memory.encoded,
+        encoded_capacity, memory.fields, memory.field_capacity, memory.strings,
+        memory.string_capacity, memory.pending, memory.pending_capacity, limits)
+        || !hpack.decoder_drop(?engine.stray)) {
+        ret fail_connection(engine, ERROR_LIMIT, H2_INTERNAL_ERROR);
+    }
+    engine.header_owner       = nil;
+    engine.header_wire_stream = header.stream_id;
+    ret event(engine, EVENT_NONE);
+}
+
+# answers a frame for a stream that is over, whether or not its host has let go of it
+fun reset_stray(engine: *Engine, id: u32) Event {
+    val stream: *Stream = stream_for(engine, id);
+    if (stream == nil) { ret reset_unknown(engine, id); }
+    ret stream_error(engine, stream, H2_STREAM_CLOSED);
+}
+
 fun start_headers(engine: *Engine, header: frame.Header) Event {
     var stream: *Stream = stream_for(engine, header.stream_id);
+    if (stream == nil && !unopened(engine, header.stream_id)
+        && (engine.role == CLIENT || remote_id(engine, header.stream_id))) {
+        ret start_stray(engine, header);
+    }
     if (stream == nil) {
-        if (engine.role == CLIENT) {
+        if (engine.role == CLIENT || !remote_id(engine, header.stream_id)) {
             ret fail_connection(engine, ERROR_PROTOCOL, H2_PROTOCOL_ERROR);
-        }
-        if (!remote_id(engine, header.stream_id)) {
-            ret fail_connection(engine, ERROR_PROTOCOL, H2_PROTOCOL_ERROR);
-        }
-        if (header.stream_id <= engine.last_remote_stream) {
-            ret reset_unknown(engine, header.stream_id);
         }
         val refuse: bool = engine.final_goaway_sent
             || engine.active_streams >= engine.configured.max_streams
@@ -2464,11 +2537,11 @@ fun start_headers(engine: *Engine, header: frame.Header) Event {
         }
     }
     if (!stream_readable(stream) && stream.state != STREAM_RESERVED_REMOTE) {
-        if (stream.state == STREAM_CLOSED) { ret stream_error(engine, stream, H2_STREAM_CLOSED); }
+        if (stream.state == STREAM_CLOSED) { ret start_stray(engine, header); }
         ret fail_connection(engine, ERROR_PROTOCOL, H2_PROTOCOL_ERROR);
     }
     if (stream.initial_headers_received && (header.flags & frame.FLAG_END_STREAM) == 0) {
-        ret stream_error(engine, stream, H2_PROTOCOL_ERROR);
+        stream.pending_reset = H2_PROTOCOL_ERROR;
     }
     if (!start_decoder(engine, stream)) {
         ret fail_connection(engine, ERROR_LIMIT, H2_INTERNAL_ERROR);
@@ -2484,14 +2557,22 @@ fun start_headers(engine: *Engine, header: frame.Header) Event {
     ret event(engine, EVENT_NONE);
 }
 
-# one fragment of the header block that `engine.header_owner` is reading
-fun read_block(engine: *Engine, stream: *Stream, input: *u8, length: usize, final: bool) Event {
-    var decoded: hpack.Decode = hpack.decoder_feed(?stream.decoder, input, length, final);
+# whether a header block has begun and not ended
+fun in_block(engine: *Engine) bool {
+    ret engine.header_wire_stream != 0;
+}
+
+# one fragment of the header block being read
+fun read_block(engine: *Engine, input: *u8, length: usize, final: bool) Event {
+    val stream:  *Stream        = engine.header_owner;
+    var decoder: *hpack.Decoder = ?engine.stray;
+    if (stream != nil) { decoder = ?stream.decoder; }
+    var decoded: hpack.Decode = hpack.decoder_feed(decoder, input, length, final);
     if (decoded.status == hpack.DECODE_NEED_ROOM) {
         if (!widen_block(engine, stream)) {
             ret fail_connection(engine, ERROR_LIMIT, H2_ENHANCE_YOUR_CALM);
         }
-        decoded = hpack.decoder_feed(?stream.decoder, input, length, final);
+        decoded = hpack.decoder_feed(decoder, input, length, final);
     }
     if (!final && decoded.status == hpack.DECODE_NEED_INPUT) { ret event(engine, EVENT_NONE); }
     if (!final || (decoded.status != hpack.DECODE_COMPLETE
@@ -2499,7 +2580,11 @@ fun read_block(engine: *Engine, stream: *Stream, input: *u8, length: usize, fina
         ret fail_connection(engine, ERROR_COMPRESSION, H2_COMPRESSION_ERROR);
     }
     release_block(engine);
-    ret finish_headers(engine, stream, decoded);
+    if (stream != nil) { ret finish_headers(engine, stream, decoded); }
+
+    val id: u32 = engine.header_wire_stream;
+    engine.header_wire_stream = 0;
+    ret reset_stray(engine, id);
 }
 
 # a head past the limits, of which nothing was kept. only a request can still be
@@ -2582,7 +2667,7 @@ fun finish_headers(engine: *Engine, stream: *Stream, decoded: hpack.Decode) Even
 
 fun header_fragment(engine: *Engine, header: frame.Header,
     input: *u8, length: usize) Event {
-    if (engine.header_owner == nil) {
+    if (!in_block(engine)) {
         val started: Event = start_headers(engine, header);
         if (started.kind != EVENT_NONE) { ret started; }
     }
@@ -2600,7 +2685,7 @@ fun header_fragment(engine: *Engine, header: frame.Header,
             val exclusive:  bool = (input[offset] & 0x80) != 0;
             val weight:     u16  = input[offset + 4]::u16 + 1;
             # the block is still decoded so the shared hpack context stays in step
-            if (!set_priority(engine, stream.id, dependency, weight, exclusive)
+            if (stream != nil && !set_priority(engine, stream.id, dependency, weight, exclusive)
                 && stream.pending_reset == H2_NO_ERROR) {
                 stream.pending_reset = H2_PROTOCOL_ERROR;
             }
@@ -2608,7 +2693,7 @@ fun header_fragment(engine: *Engine, header: frame.Header,
         }
     }
     val final: bool = (header.flags & frame.FLAG_END_HEADERS) != 0;
-    ret read_block(engine, stream, (?input[offset]), finish - offset, final);
+    ret read_block(engine, ?input[offset], finish - offset, final);
 }
 
 fun start_push(engine: *Engine, header: frame.Header) Event {
@@ -2646,16 +2731,15 @@ fun start_push(engine: *Engine, header: frame.Header) Event {
     engine.header_kind        = HEADER_PUSH;
     engine.header_end_stream  = false;
     val final: bool = (header.flags & frame.FLAG_END_HEADERS) != 0;
-    ret read_block(engine, promised, ?engine.frame_payload[offset], finish - offset, final);
+    ret read_block(engine, ?engine.frame_payload[offset], finish - offset, final);
 }
 
 fun continuation(engine: *Engine, header: frame.Header) Event {
-    if (engine.header_owner == nil || header.stream_id != engine.header_wire_stream) {
+    if (!in_block(engine) || header.stream_id != engine.header_wire_stream) {
         ret fail_connection(engine, ERROR_PROTOCOL, H2_PROTOCOL_ERROR);
     }
-    val stream: *Stream = engine.header_owner;
-    val final:  bool    = (header.flags & frame.FLAG_END_HEADERS) != 0;
-    ret read_block(engine, stream, engine.frame_payload, engine.frame_payload_length, final);
+    val final: bool = (header.flags & frame.FLAG_END_HEADERS) != 0;
+    ret read_block(engine, engine.frame_payload, engine.frame_payload_length, final);
 }
 
 fun account_consumed(engine: *Engine, stream: *Stream, count: usize) bool {
@@ -2684,10 +2768,7 @@ fun discard_data(engine: *Engine, stream: *Stream, length: u32, code: u32) Event
 fun handle_data(engine: *Engine, header: frame.Header) Event {
     val stream: *Stream = stream_for(engine, header.stream_id);
     if (stream == nil) {
-        if ((remote_id(engine, header.stream_id) && header.stream_id > engine.last_remote_stream)
-            || (local_id(engine, header.stream_id)
-            && engine.next_local_stream != 0
-            && header.stream_id >= engine.next_local_stream)) {
+        if (unopened(engine, header.stream_id)) {
             ret fail_connection(engine, ERROR_PROTOCOL, H2_PROTOCOL_ERROR);
         }
         if (!charge_connection(engine, header.length)) {
@@ -2883,7 +2964,7 @@ pub fun process(engine: *Engine, now: time.Instant) Event {
         }
         or (parsed.kind == frame.EVENT_FRAME_END) {
             val handled: Event = handle_frame(engine, parsed.header);
-            if (engine.header_owner == nil) { engine.header_deadline = deadline.none(); }
+            if (!in_block(engine)) { engine.header_deadline = deadline.none(); }
             settle_payload(engine);
             if (handled.kind != EVENT_NONE) { ret handled; }
             budget = budget - 1;
@@ -3872,7 +3953,7 @@ rec Fixture {
     refused_pending:       [16]hpack.Entry;
     read_buffer:           [2048]u8;
     controls:              [16]Control;
-    inbound_entries:       [16]hpack.Entry;
+    inbound_entries:       [128]hpack.Entry;
     inbound_storage:       [4096]u8;
     outbound_entries:      [16]hpack.Entry;
     outbound_storage:      [4096]u8;
@@ -4008,7 +4089,7 @@ fun start_engine(fixture: *Fixture, connection: *transport.Transport,
     refused.pending_capacity = 16;
     ret init(?fixture.engine, role, connection, scope, ?fixture.source, ?fixture.account,
         ?fixture.read_buffer[0], 2048, ?fixture.controls[0], 16,
-        ?fixture.inbound_entries[0], 16, ?fixture.inbound_storage[0], 4096,
+        ?fixture.inbound_entries[0], 128, ?fixture.inbound_storage[0], 4096,
         ?fixture.outbound_entries[0], 16, ?fixture.outbound_storage[0], 4096,
         refused, configured, fixture.clock);
 }
@@ -4674,6 +4755,151 @@ test hpack__refused_stream_still_updates_table {
     if (second_refusal.kind != EVENT_STREAM_ERROR
         || second_refusal.code != H2_REFUSED_STREAM
         || fixture.engine.state != OPEN) { ret 5; }
+    ret 0;
+}
+
+# the peer refers to entries by their place among all that the table's size has room for
+test init__table_with_too_few_entries_refused {
+    var fixture: Fixture;
+    var engine:  Engine;
+    if (!make_fixture(?fixture, SERVER, test_config())) { ret 1; }
+    var entries: usize = 126;
+    for (entries < 128) {
+        entries = entries + 1;
+        val taken: bool = init(?engine, SERVER, ?fixture.wire, fixture.engine.scope,
+            ?fixture.source, ?fixture.account, ?fixture.read_buffer[0], 2048,
+            ?fixture.controls[0], 16, ?fixture.inbound_entries[0], entries,
+            ?fixture.inbound_storage[0], 4096, ?fixture.outbound_entries[0], 16,
+            ?fixture.outbound_storage[0], 4096, fixture.engine.refused_memory, test_config(),
+            fixture.clock);
+        if (taken != (entries == 128)) { ret 2; }
+    }
+    ret 0;
+}
+
+# a head whose one field the table takes in, over as many frames as it has parts
+#[testing]
+fun receive_insert(fixture: *Fixture, id: u32, flags: u8, lead: *u8, first: usize,
+    parts: usize) Event {
+    var block: [16]u8;
+    memory.raw_copy(?block[0], lead, first);
+    memory.raw_copy(?block[first], "\x40\x01k\x01v"::*u8, 5);
+    val length: usize = first + 5;
+    if (parts == 1) {
+        ret receive_frame(fixture, frame.FRAME_HEADERS, flags | frame.FLAG_END_HEADERS, id,
+            ?block[0], length);
+    }
+    val opened: Event = receive_frame(fixture, frame.FRAME_HEADERS, flags, id, ?block[0], length - 2);
+    if (opened.kind != EVENT_NEED_READ) { ret opened; }
+    ret receive_frame(fixture, frame.FRAME_CONTINUATION, frame.FLAG_END_HEADERS, id,
+        ?block[length - 2], 2);
+}
+
+# whether a frame came for a stream that is over, and the block in it reached the table
+#[testing]
+fun stray_taken(fixture: *Fixture, result: Event, id: u32, entries: usize) bool {
+    ret result.kind == EVENT_STREAM_ERROR && result.stream_id == id
+        && result.code == H2_STREAM_CLOSED && fixture.engine.state == OPEN
+        && fixture.engine.inbound_table.count == entries && !fixture.engine.block_held
+        && !fixture.engine.header_deadline.active;
+}
+
+# a client that gave a call up has let go of its stream while the answer is on its way,
+# which costs its other calls nothing
+test hpack__block_of_a_released_call_updates_table {
+    var fixture: Fixture;
+    if (!make_fixture(?fixture, CLIENT, test_config())
+        || client_handshake(?fixture).kind != EVENT_SETTINGS
+        || !drain_output(?fixture)) { ret 1; }
+    var ids: [3]u32;
+    var i:   usize = 0;
+    for (i < 3) {
+        ids[i] = open_local(?fixture.engine, nil);
+        i      = i + 1;
+    }
+    if (ids[2] != 5 || !cancel_stream(?fixture.engine, 1, H2_CANCEL)
+        || !release_stream(?fixture.engine, 1, stream_for(?fixture.engine, 1).generation,
+        fixture.clock) || !drain_output(?fixture)) { ret 2; }
+    if (!stray_taken(?fixture, receive_insert(?fixture, 1, 0, "\x88", 1, 1), 1, 1)) { ret 3; }
+    if (!stray_taken(?fixture, receive_insert(?fixture, 1, frame.FLAG_END_STREAM, nil, 0, 2), 1, 2)) {
+        ret 4;
+    }
+
+    # one that is over and has yet to be let go of is no different
+    if (!cancel_stream(?fixture.engine, 3, H2_CANCEL)
+        || !stray_taken(?fixture, receive_insert(?fixture, 3, 0, "\x88", 1, 1), 3, 3)) { ret 5; }
+
+    val answered: Event = receive_frame(?fixture, frame.FRAME_HEADERS, frame.FLAG_END_HEADERS,
+        5, "\x88\xc0"::*u8, 2);
+    if (answered.kind != EVENT_RESPONSE_HEADERS || answered.headers.count != 2
+        || !field.name_equal(answered.headers.fields[1].name, view.view("k", 1))) { ret 6; }
+
+    # a stream that was never opened is still an error of the connection's
+    if (receive_insert(?fixture, 7, 0, "\x88", 1, 1).kind != EVENT_ERROR) { ret 7; }
+    ret 0;
+}
+
+# a server may be done with a request before its trailers come
+test hpack__block_of_an_answered_request_updates_table {
+    var fixture: Fixture;
+    var served:  [3]ExchangeMemory;
+    if (!served_handshake(?fixture) || !open_request(?fixture, 1, false, ?served[0])
+        || !open_request(?fixture, 3, false, ?served[1])
+        || !cancel_stream(?fixture.engine, 1, H2_INTERNAL_ERROR)
+        || !drain_output(?fixture)) { ret 1; }
+    val end: u8 = frame.FLAG_END_STREAM;
+    if (!stray_taken(?fixture, receive_insert(?fixture, 1, end, nil, 0, 1), 1, 1)) { ret 2; }
+    if (!release_stream(?fixture.engine, 1, stream_for(?fixture.engine, 1).generation,
+        fixture.clock) || !drain_output(?fixture)
+        || !stray_taken(?fixture, receive_insert(?fixture, 1, end, nil, 0, 2), 1, 2)) { ret 3; }
+
+    # trailers that do not end their stream reset it, and count all the same
+    val open: Event = receive_insert(?fixture, 3, 0, nil, 0, 1);
+    if (open.kind != EVENT_STREAM_ERROR || open.code != H2_PROTOCOL_ERROR
+        || fixture.engine.inbound_table.count != 3 || fixture.engine.state != OPEN) { ret 4; }
+    val next: Event = receive_frame(?fixture, frame.FRAME_HEADERS, frame.FLAG_END_HEADERS, 5,
+        "\x82\x86\x84\x01\x01x\xc0"::*u8, 7);
+    if (next.kind != EVENT_REQUEST_HEADERS || next.headers.count != 5
+        || !make_exchange(?served[2], next.generation, 5)
+        || !bind_exchange(?fixture.engine, 5, ?served[2].exchange)
+        || !release_event(?fixture.engine, 5, next.generation)) { ret 5; }
+
+    # three requests were made, and two have had their trailers skipped
+    if (!stray_taken(?fixture, receive_insert(?fixture, 1, end, nil, 0, 1), 1, 4)) { ret 6; }
+    if (receive_insert(?fixture, 1, end, nil, 0, 1).kind != EVENT_ERROR
+        || fixture.engine.h2_error != H2_ENHANCE_YOUR_CALM) { ret 7; }
+    ret 0;
+}
+
+# a stream may be let go of while one of its blocks is only half there
+test release_stream__inside_a_block_keeps_the_table {
+    var fixture: Fixture;
+    if (!make_fixture(?fixture, CLIENT, wide_config())
+        || client_handshake(?fixture).kind != EVENT_SETTINGS
+        || open_local(?fixture.engine, nil) != 1 || open_local(?fixture.engine, nil) != 3
+        || !drain_output(?fixture)) { ret 1; }
+    val held: usize = fixture.account.used[0];
+
+    # longer than the stream's first buffers, so it has others by then
+    var block: [900]u8;
+    memory.raw_copy(?block[0], "\x88\x00\x01a\x7f\x8e\x22"::*u8, 7);
+    memory.raw_fill(?block[7], 'v', 893);
+    if (receive_frame(?fixture, frame.FRAME_HEADERS, 0, 1, ?block[0], 900).kind != EVENT_NEED_READ) { ret 2; }
+    memory.raw_fill(?block[0], 'v', 7);
+    var i: usize = 0;
+    for (i < 4) {
+        if (receive_frame(?fixture, frame.FRAME_CONTINUATION, 0, 1, ?block[0], 900).kind
+            != EVENT_NEED_READ) { ret 3; }
+        i = i + 1;
+    }
+    if (!cancel_stream(?fixture.engine, 1, H2_CANCEL)
+        || !release_stream(?fixture.engine, 1, stream_for(?fixture.engine, 1).generation,
+        fixture.clock) || fixture.account.used[0] >= held || !fixture.engine.block_held) { ret 4; }
+    if (!stray_taken(?fixture, receive_frame(?fixture, frame.FRAME_CONTINUATION,
+        frame.FLAG_END_HEADERS, 1, "\x40\x01k\x01v"::*u8, 5), 1, 1)) { ret 5; }
+    val answered: Event = receive_frame(?fixture, frame.FRAME_HEADERS, frame.FLAG_END_HEADERS,
+        3, "\x88\xbe"::*u8, 2);
+    if (answered.kind != EVENT_RESPONSE_HEADERS || answered.headers.count != 2) { ret 6; }
     ret 0;
 }
 

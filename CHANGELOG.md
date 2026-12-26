@@ -15,6 +15,9 @@
 
 ### Fixed
 
+- A header block that arrives for an HTTP/2 stream that is over reaches the field table the two sides share, and the stream alone is reset. An answer still on its way when a client had given its call up and released the stream failed the connection with `PROTOCOL_ERROR`, and every other call on it. Trailers for a request a server was done with were skipped unread, as was a second head that did not end its stream, so a later block could fail the connection with `COMPRESSION_ERROR`. A server reads one such block for each request the client made, which is all its trailers can come to, and ends the connection with `ENHANCE_YOUR_CALM` on more. #336
+- `release_stream` in the middle of one of the stream's header blocks reads the rest of it without the stream. It went on reading into memory that had been given back. #336
+- **`init` of the HTTP/2 engine refuses an inbound table with fewer entries than one for every 32 bytes of `hpack.max_dynamic_table_bytes`.** With fewer, entries the peer still referred to were dropped, and the connection failed with `COMPRESSION_ERROR` once enough short fields had come. A host with 4096 bytes needs 128. #336
 - An extended CONNECT whose `:path` does not begin with a slash is malformed, as it is for any other request. #334
 
 ## [0.33.3] - 2026-12-26
