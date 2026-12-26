@@ -178,10 +178,13 @@ fun limits_valid(limits: Limits) bool {
         && limits.max_string_bytes != 0 && limits.max_encoded_block_bytes != 0;
 }
 
+# what an entry counts for beside its name and value (rfc 7541 section 4.1)
+pub val ENTRY_OVERHEAD: usize = 32;
+
 fun entry_size(name: view.View, value: view.View) usize {
     if (name.len > (-1)::usize - value.len
-        || name.len + value.len > (-1)::usize - 32) { ret (-1)::usize; }
-    ret name.len + value.len + 32;
+        || name.len + value.len > (-1)::usize - ENTRY_OVERHEAD) { ret (-1)::usize; }
+    ret name.len + value.len + ENTRY_OVERHEAD;
 }
 
 fun view_valid(value: view.View) bool {
@@ -625,7 +628,8 @@ pub fun decoder_init(decoder: *Decoder, table: *DynamicTable,
     ret true;
 }
 
-# moves an unfinished block to larger buffers, copying what was fed of it
+# moves an unfinished block to larger buffers, copying what was fed of it. a block that
+# was given up needs no more room for its fields than any block starts with
 # ---
 # ret: false, and nothing changed, when a buffer is missing or smaller than the
 #      one it replaces, or the block is finished
@@ -634,9 +638,9 @@ pub fun decoder_widen(decoder: *Decoder, encoded: *u8, encoded_capacity: usize,
     pending: *Entry, pending_capacity: usize) bool {
     if (decoder == nil || !decoder.initialized || decoder.finished
         || encoded == nil || encoded_capacity < decoder.encoded_capacity
-        || fields == nil || field_capacity < decoder.field_capacity
-        || storage == nil || storage_capacity < decoder.storage_capacity
-        || pending == nil
+        || fields == nil || storage == nil || pending == nil
+        || (!decoder.dropping && (field_capacity < decoder.field_capacity
+        || storage_capacity < decoder.storage_capacity))
         || (pending_capacity < decoder.limits.max_header_count
         && pending_capacity < field_capacity)) { ret false; }
     if (encoded != decoder.encoded) {
@@ -978,7 +982,7 @@ fun drop_block(decoder: *Decoder) Error {
         # an entry past the table's size empties it, whatever the entry holds. any
         # other must have fitted, or the table would no longer match the peer's
         if (name_length > table.max_bytes || value.length > table.max_bytes - name_length
-            || name_length + value.length + 32 > table.max_bytes) {
+            || name_length + value.length + ENTRY_OVERHEAD > table.max_bytes) {
             table_clear(table);
             cnt;
         }
