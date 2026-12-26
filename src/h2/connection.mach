@@ -2719,8 +2719,13 @@ fun start_push(engine: *Engine, header: frame.Header) Event {
     if (engine.role != CLIENT || engine.configured.local.enable_push == 0) {
         ret fail_connection(engine, ERROR_PROTOCOL, H2_PROTOCOL_ERROR);
     }
+    # the server may not know yet that the call is over, and has counted on what the block
+    # does to the table they share
     val parent: *Stream = stream_for(engine, header.stream_id);
-    if (parent == nil || !stream_readable(parent)) {
+    var over:   bool    = false;
+    if (parent == nil) { over = !unopened(engine, header.stream_id); }
+    or                 { over = parent.state == STREAM_CLOSED; }
+    if (!over && !stream_readable(parent)) {
         ret fail_connection(engine, ERROR_PROTOCOL, H2_PROTOCOL_ERROR);
     }
     var offset: usize = 0;
@@ -2735,7 +2740,7 @@ fun start_push(engine: *Engine, header: frame.Header) Event {
     if (!remote_id(engine, promised_id) || promised_id <= engine.last_remote_stream) {
         ret fail_connection(engine, ERROR_PROTOCOL, H2_PROTOCOL_ERROR);
     }
-    val refuse: bool = engine.final_goaway_sent
+    val refuse: bool = over || engine.final_goaway_sent
         || engine.active_streams >= engine.configured.max_streams;
     val promised: *Stream = new_remote_stream(engine, promised_id,
         STREAM_RESERVED_REMOTE, refuse);
@@ -3470,10 +3475,9 @@ pub fun set_writable(engine: *Engine, id: u32, ready: bool, now: time.Instant) b
     ret true;
 }
 
-# the scheduler can hand a stream the connection window and room in the write
-# buffer, behind everything that goes ahead of its data
-fun scheduler_open(engine: *Engine) bool {
-    if (engine.send_window <= 0 || engine.write_pending || !queue_empty(engine)) { ret false; }
+# the write buffer has room for a stream's data, behind everything that goes ahead of it
+fun data_open(engine: *Engine) bool {
+    if (engine.write_pending || !queue_empty(engine)) { ret false; }
     val most: usize = largest_write(engine.configured);
     ret engine.write_length == 0 || (engine.write_length <= most
         && most - engine.write_length >= 9 + LEAST_CUT);
@@ -3486,7 +3490,7 @@ fun scheduler_open(engine: *Engine) bool {
 pub fun writable_stream(engine: *Engine) u32 {
     if (engine == nil || !engine.initialized) { ret 0; }
     fill_output(engine);
-    if (!scheduler_open(engine)) { ret 0; }
+    if (engine.send_window <= 0 || !data_open(engine)) { ret 0; }
     if (engine.scheduled_stream != 0) {
         val scheduled: *Stream = stream_for(engine, engine.scheduled_stream);
         if (scheduled != nil && schedulable(scheduled)) { ret scheduled.id; }
@@ -3530,6 +3534,27 @@ pub fun has_moved(engine: *Engine) bool {
     ret engine != nil && engine.initialized && !list_empty(engine, LIST_MOVED);
 }
 
+# whether the stream may put data in the write buffer now: it is its turn and both windows
+# are open, or it has only its end to send, which counts against neither (rfc 9113 section
+# 6.9.1) and needs no turn
+fun data_due(engine: *Engine, stream: *Stream, bare: bool) bool {
+    if (bare) {
+        fill_output(engine);
+        ret data_open(engine);
+    }
+    ret writable_stream(engine) == stream.id && engine.send_window > 0 && stream.send_window > 0;
+}
+
+# put more of a stream's body in the write buffer
+# ---
+# engine:     the engine
+# id:         the stream, which `writable_stream` named. any stream may offer an end alone
+# input:      the bytes
+# length:     how many. zero only with `end_stream`
+# end_stream: whether the body ends with them
+# now:        the time
+# ret:        what was taken, which is less than `length` where a frame, a window or the
+#             buffer has room for less
 pub fun offer_data(engine: *Engine, id: u32, input: *u8,
     length: usize, end_stream: bool, now: time.Instant) Offer {
     if (engine == nil || !engine.initialized || (input == nil && length != 0)
@@ -3539,20 +3564,18 @@ pub fun offer_data(engine: *Engine, id: u32, input: *u8,
             stream_id: id, error: ERROR_STATE};
     }
     engine.now = deadline.latest(engine.now, now);
-    val stream:    *Stream = stream_for(engine, id);
-    val scheduled: u32     = writable_stream(engine);
+    val stream: *Stream = stream_for(engine, id);
     if (stream == nil || !stream_writable(stream) || !stream.initial_headers_sent
-        || scheduled != id
-        || engine.send_window <= 0 || stream.send_window <= 0) {
+        || !data_due(engine, stream, length == 0)) {
         ret Offer{status: OFFER_BLOCKED, consumed: 0, produced: 0,
             stream_id: id, error: ERROR_STATE};
     }
     var most: usize = engine.peer.max_frame_size::usize;
     if (most > engine.configured.max_frame_payload) { most = engine.configured.max_frame_payload; }
     var take: usize = length;
-    if (take > most)                    { take = most; }
-    if (take::i64 > engine.send_window) { take = engine.send_window::usize; }
-    if (take::i64 > stream.send_window) { take = stream.send_window::usize; }
+    if (take > most)                                 { take = most; }
+    if (take != 0 && take::i64 > engine.send_window) { take = engine.send_window::usize; }
+    if (take != 0 && take::i64 > stream.send_window) { take = stream.send_window::usize; }
     var final: bool = end_stream && take == length;
     if (!content.admits(?stream.outbound, take::u64, final)) {
         engine.scheduled_stream = 0;
@@ -3584,8 +3607,8 @@ pub fun offer_data(engine: *Engine, id: u32, input: *u8,
     engine.send_window = engine.send_window - take::i64;
     stream.send_window = stream.send_window - take::i64;
     content.take(?stream.outbound, take::u64, final);
-    engine.scheduled_stream = 0;
-    if (take == length) { stream.writable = false; }
+    if (engine.scheduled_stream == id) { engine.scheduled_stream = 0; }
+    if (take == length)                { stream.writable = false; }
     stream.ending = final;
     stage_stream(engine, stream);
     var status_value: OfferStatus = OFFER_PARTIAL;
@@ -3882,7 +3905,7 @@ pub fun pending_work(engine: *Engine) bool {
         ret true;
     }
     ret event_ready(engine) || close_ready(engine) || linger_ready(engine)
-        || (!engine.memory_blocked && scheduler_open(engine)
+        || (!engine.memory_blocked && engine.send_window > 0 && data_open(engine)
         && !list_empty(engine, LIST_WRITABLE));
 }
 
@@ -4857,6 +4880,44 @@ test hpack__block_of_a_released_call_updates_table {
 
     # a stream that was never opened is still an error of the connection's
     if (receive_insert(?fixture, 7, 0, "\x88", 1, 1).kind != EVENT_ERROR) { ret 7; }
+    ret 0;
+}
+
+# a promise of `promised` on `parent`, whose block puts a new field in the table
+#[testing]
+fun receive_promise(fixture: *Fixture, parent: u32, promised: u32, name: u8) Event {
+    var payload: [15]u8 = [15]u8{0, 0, 0, 0, 0x82, 0x86, 0x84, 0x01, 0x01, 'x',
+        0x40, 0x01, name, 0x01, 'v'};
+    put_u32(?payload[0], promised);
+    ret receive_frame(fixture, frame.FRAME_PUSH_PROMISE, frame.FLAG_END_HEADERS, parent,
+        ?payload[0], 15);
+}
+
+# a server may promise more on a call before it hears that the client gave it up
+test push_promise__on_a_closed_call_is_refused {
+    var fixture: Fixture;
+    if (!make_fixture(?fixture, CLIENT, test_config())
+        || client_handshake(?fixture).kind != EVENT_SETTINGS
+        || !drain_output(?fixture)) { ret 1; }
+    if (open_local(?fixture.engine, nil) != 1 || open_local(?fixture.engine, nil) != 3
+        || !cancel_stream(?fixture.engine, 1, H2_CANCEL)
+        || !drain_output(?fixture)) { ret 2; }
+    val late: Event = receive_promise(?fixture, 1, 2, 'a');
+    if (late.kind != EVENT_STREAM_ERROR || late.stream_id != 2 || late.code != H2_REFUSED_STREAM
+        || fixture.engine.state != OPEN || fixture.engine.inbound_table.count != 1) { ret 3; }
+
+    # nor does it matter whether the client has let go of the call
+    if (!release_stream(?fixture.engine, 1, stream_for(?fixture.engine, 1).generation,
+        fixture.clock) || !drain_output(?fixture)) { ret 4; }
+    val later: Event = receive_promise(?fixture, 1, 4, 'b');
+    if (later.kind != EVENT_STREAM_ERROR || later.stream_id != 4
+        || later.code != H2_REFUSED_STREAM || fixture.engine.state != OPEN
+        || fixture.engine.inbound_table.count != 2) { ret 5; }
+
+    # a call that is still on takes one, and one nobody made is the connection's error
+    if (receive_promise(?fixture, 3, 6, 'c').kind != EVENT_PUSH_PROMISE
+        || !release_event(?fixture.engine, 6, stream_for(?fixture.engine, 6).generation)
+        || receive_promise(?fixture, 5, 8, 'd').kind != EVENT_ERROR) { ret 6; }
     ret 0;
 }
 
@@ -6747,6 +6808,40 @@ test deadline__stalled_request_resets_alone {
         != EVENT_STREAM_END) { ret 6; }
     if (!due_at(next_deadline(?fixture.engine), test_now(400))
         || tick(?fixture.engine, just_before(400)).kind != EVENT_NONE) { ret 7; }
+    ret 0;
+}
+
+# an end without bytes is no part of what the window counts
+test offer_data__empty_end_needs_no_window {
+    var fixture: Fixture;
+    var served:  [2]ExchangeMemory;
+    if (!served_handshake(?fixture)) { ret 1; }
+    var setting: [6]u8;
+    setting[0] = 0;
+    setting[1] = frame.SETTINGS_INITIAL_WINDOW_SIZE::u8;
+    put_u32(?setting[2], 10);
+    if (receive_frame(?fixture, frame.FRAME_SETTINGS, 0, 0, ?setting[0], 6).kind != EVENT_SETTINGS
+        || !drain_output(?fixture) || !open_request(?fixture, 1, true, ?served[0])
+        || !open_request(?fixture, 3, true, ?served[1])
+        || !respond(?fixture, 1) || !respond(?fixture, 3)) { ret 2; }
+    var piece: [10]u8;
+    if (!set_writable(?fixture.engine, 1, true, fixture.clock)
+        || offer_data(?fixture.engine, 1, ?piece[0], 10, false, fixture.clock).consumed != 10) { ret 3; }
+
+    # it goes behind what is staged, and leaves another stream's turn to it
+    if (!set_writable(?fixture.engine, 3, true, fixture.clock)
+        || writable_stream(?fixture.engine) != 3
+        || offer_data(?fixture.engine, 1, nil, 0, true, fixture.clock).status != OFFER_DONE
+        || writable_stream(?fixture.engine) != 3
+        || !submit_write(?fixture.engine, fixture.clock)) { ret 4; }
+    var sent:  [2]Sent;
+    var total: usize = 0;
+    if (!read_frames(?fixture, ?sent[0], 2, ?total) || total != 2
+        || sent[1].typ != frame.FRAME_DATA || sent[1].stream != 1 || sent[1].length != 0
+        || (sent[1].flags & frame.FLAG_END_STREAM) == 0) { ret 5; }
+
+    # a write in flight holds it back like anything else
+    if (offer_data(?fixture.engine, 3, nil, 0, true, fixture.clock).status != OFFER_BLOCKED) { ret 6; }
     ret 0;
 }
 

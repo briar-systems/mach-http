@@ -409,7 +409,8 @@ length.
 
 Header blocks may span any number of HEADERS, PUSH_PROMISE, and CONTINUATION frames.
 No control frame can interleave with an outbound continuation sequence. Incoming
-blocks commit their shared HPACK table before HTTP semantic validation, as required
+blocks, those of a promise on a call that is over among them, commit their shared
+HPACK table before HTTP semantic validation, as required
 to keep compression synchronized even when one stream is reset.
 
 The semantic validator is `http.core.section`, shared with the HTTP/3 engine since
@@ -449,7 +450,9 @@ table, so the order is the same. While the set stays unchanged, each period of
 member waits more than one period.
 
 `offer_data` accepts only the selected stream, copies no more than all negotiated
-and configured frame and window limits, and reports partial consumption.
+and configured frame and window limits, and reports partial consumption. An offer of
+nothing but the end of the body needs no window and no turn, so any stream may make it
+once what was staged before has left it room.
 
 ### One write, many frames
 

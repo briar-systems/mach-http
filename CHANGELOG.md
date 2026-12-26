@@ -10,6 +10,8 @@
 ### Fixed
 
 - **`write_timeout_ns` of the HTTP/1.1 engine is the time of one write, as it says.** It ran from the head of a response to its last byte, so a response that took longer was cut though its client was still taking it, and so was one whose host had nothing to send for that long. The same went for a client's request. #340
+- An empty DATA frame that ends an HTTP/2 stream no longer waits for the send window, which it does not count against. The peer waited for the end until it granted more. #341
+- A PUSH_PROMISE on a call that the client has given up is refused, and its header block read for the field table. It failed the connection with `PROTOCOL_ERROR`, and every other call on it. #341
 
 ## [0.34.0] - 2026-12-26
 
