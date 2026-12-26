@@ -528,6 +528,8 @@ pub fun init(engine: *Engine, role: Role, connection_transport: *transport.Trans
         || slots == nil || capacity == 0 || !config_valid(configured, capacity)
         || source == nil || account == nil || !account.open
         || !deadline.valid_now(now)) { ret false; }
+    # a host hands records out again, so nothing of the last connection may be left
+    @engine        = Engine{};
     engine.source  = source;
     engine.account = account;
     var i: usize = 0;
@@ -537,52 +539,28 @@ pub fun init(engine: *Engine, role: Role, connection_transport: *transport.Trans
         reset_slot(engine, ?slots[i]);
         i = i + 1;
     }
-    engine.role               = role;
-    engine.state              = OPEN;
-    engine.configured         = configured;
-    engine.transport          = connection_transport;
-    engine.scope              = scope;
-    engine.slots              = slots;
-    engine.capacity           = configured.max_pipeline;
-    engine.head               = 0;
-    engine.count              = 0;
-    engine.next_sequence      = 1;
-    engine.receiving          = NO_SLOT;
-    engine.refused            = Refused{};
-    engine.read_buffer        = nil;
-    engine.read_capacity      = 0;
-    engine.read_held          = false;
-    engine.readable           = false;
-    engine.read_kind          = transport.READABLE;
-    engine.input_length       = 0;
-    engine.input_offset       = 0;
-    engine.input_eof          = false;
-    engine.read_pending       = false;
-    engine.write_buffer       = nil;
-    engine.write_capacity     = 0;
-    engine.write_held         = false;
-    engine.write_length       = 0;
-    engine.write_offset       = 0;
-    engine.write_pending      = false;
-    engine.write_terminal     = false;
-    engine.write_slot         = NO_SLOT;
-    engine.write_kind         = OUT_NONE;
-    engine.held_body          = nil;
-    engine.held_length        = 0;
-    engine.held_final         = false;
-    engine.held_slot          = NO_SLOT;
-    engine.shutdown_pending   = false;
-    engine.shutdown_done      = false;
-    engine.lingering          = linger.Linger{};
-    engine.close_pending      = false;
-    engine.graceful_requested = false;
-    engine.tunnel_slot        = NO_SLOT;
-    engine.tunnel_reported    = false;
-    engine.idle_deadline      = deadline.after(now, configured.idle_timeout_ns);
-    engine.wait_deadline      = Deadline{active: false, at: now};
-    engine.total_deadline     = deadline.after_optional(now, configured.total_timeout_ns);
-    engine.error              = ERROR_NONE;
-    engine.initialized        = true;
+    engine.role           = role;
+    engine.state          = OPEN;
+    engine.configured     = configured;
+    engine.transport      = connection_transport;
+    engine.scope          = scope;
+    engine.slots          = slots;
+    engine.capacity       = configured.max_pipeline;
+    engine.next_sequence  = 1;
+    engine.receiving      = NO_SLOT;
+    engine.refused        = Refused{};
+    engine.read_kind      = transport.READABLE;
+    engine.write_slot     = NO_SLOT;
+    engine.write_kind     = OUT_NONE;
+    engine.write_file     = body.FileRange{};
+    engine.held_slot      = NO_SLOT;
+    engine.lingering      = linger.Linger{};
+    engine.tunnel_slot    = NO_SLOT;
+    engine.idle_deadline  = deadline.after(now, configured.idle_timeout_ns);
+    engine.wait_deadline  = Deadline{active: false, at: now};
+    engine.total_deadline = deadline.after_optional(now, configured.total_timeout_ns);
+    engine.error          = ERROR_NONE;
+    engine.initialized    = true;
     await_request(engine, now);
     ret true;
 }
@@ -1998,6 +1976,11 @@ fun make_fixture(fixture: *Fixture, role: Role, pipeline: usize) bool {
 #[testing]
 fun start_engine(fixture: *Fixture, connection: *transport.Transport,
     scope: *cancel.Scope, role: Role, pipeline: usize) bool {
+    # whatever a released engine left behind, no part of it may reach the next
+    if (!fixture.engine.initialized) {
+        memory.raw_fill(?fixture.engine, 0xAA, $size_of(Engine));
+        fixture.engine.initialized = false;
+    }
     ret init(?fixture.engine, role, connection, scope,
         ?fixture.slots[0], pipeline, ?fixture.source, ?fixture.account,
         test_config(pipeline), test_now(100));

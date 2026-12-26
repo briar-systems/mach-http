@@ -1564,6 +1564,8 @@ pub fun init[T](engine: *Engine[T], role: Role, transport: Transport[T],
     val settings_length: usize = encode_settings(configured.local,
         ?settings_bytes[0], 96);
     if (settings_length == 0) { ret false; }
+    # a host hands records out again, so nothing of the last connection may be left
+    @engine = Engine[T]{};
     queue_init(?engine.control, 0);
     queue_init(?engine.encoder, configured.encoder_queue_bytes);
     queue_init(?engine.decoder, configured.decoder_queue_bytes);
@@ -1584,50 +1586,27 @@ pub fun init[T](engine: *Engine[T], role: Role, transport: Transport[T],
         engine.lists[kind] = streams.list_make(kind);
         kind               = kind + 1;
     }
-    engine.source         = storage.source;
-    engine.account        = storage.account;
-    engine.request_sets   = 0;
-    engine.accept_parked  = false;
-    engine.memory_refused = false;
-    engine.role           = role;
-    engine.state          = STARTING;
-    engine.configured     = configured;
-    engine.peer           = Settings{qpack_max_table_capacity: 0,
+    engine.source     = storage.source;
+    engine.account    = storage.account;
+    engine.role       = role;
+    engine.state      = STARTING;
+    engine.configured = configured;
+    engine.peer       = Settings{qpack_max_table_capacity: 0,
         max_field_section_size:  (-1)::usize, qpack_blocked_streams: 0,
         enable_connect_protocol: false, h3_datagram: false};
-    engine.transport                  = transport;
-    engine.scope                      = scope;
-    engine.output_streams             = 0;
-    engine.peer_decoder               = nil;
-    engine.stream_visits              = 0;
-    engine.rejected_count             = 0;
-    engine.active_requests            = 0;
-    engine.active_peer_unidirectional = 0;
-    engine.next_generation            = 1;
-    engine.local_control.kind         = STREAM_CONTROL;
-    engine.local_encoder.kind         = STREAM_QPACK_ENCODER;
-    engine.local_decoder.kind         = STREAM_QPACK_DECODER;
-    engine.local_control.opened       = false;
-    engine.local_encoder.opened       = false;
-    engine.local_decoder.opened       = false;
-    engine.peer_settings_received     = false;
-    engine.local_settings_sent        = false;
-    engine.inbound_reported           = 0;
-    engine.pending_increment          = 0;
-    engine.last_remote_request        = NO_STREAM;
-    engine.remote_goaway              = MAX_STREAM_ID;
-    engine.local_goaway               = MAX_STREAM_ID;
-    engine.goaway_received            = false;
-    engine.goaway_sent                = false;
-    engine.final_goaway_sent          = false;
-    engine.graceful                   = false;
-    engine.linger_forgone             = false;
-    engine.close_started              = false;
-    engine.error                      = ERROR_NONE;
-    engine.h3_error                   = H3_NO_ERROR;
-    engine.transport_error            = 0;
-    engine.outbound_limits            = configured.outbound_qpack;
-    engine.initialized                = true;
+    engine.transport           = transport;
+    engine.scope               = scope;
+    engine.next_generation     = 1;
+    engine.local_control.kind  = STREAM_CONTROL;
+    engine.local_encoder.kind  = STREAM_QPACK_ENCODER;
+    engine.local_decoder.kind  = STREAM_QPACK_DECODER;
+    engine.last_remote_request = NO_STREAM;
+    engine.remote_goaway       = MAX_STREAM_ID;
+    engine.local_goaway        = MAX_STREAM_ID;
+    engine.error               = ERROR_NONE;
+    engine.h3_error            = H3_NO_ERROR;
+    engine.outbound_limits     = configured.outbound_qpack;
+    engine.initialized         = true;
     if (!queue_stream_prefix(?engine.control, frame.STREAM_CONTROL)
         || !queue_stream_prefix(?engine.encoder, frame.STREAM_QPACK_ENCODER)
         || !queue_stream_prefix(?engine.decoder, frame.STREAM_QPACK_DECODER)
@@ -4379,6 +4358,11 @@ fun make_fixture_on(fixture: *Fixture, role: Role, configured: Config,
 # exactly what a pool does with a recycled engine
 #[testing]
 fun start_engine(fixture: *Fixture, role: Role, configured: Config) bool {
+    # whatever a released engine left behind, no part of it may reach the next
+    if (!fixture.engine.initialized) {
+        memory.raw_fill((?fixture.engine):~*u8, 0xAA, $size_of(Engine[TestTransport]));
+        fixture.engine.initialized = false;
+    }
     val transport: Transport[TestTransport] = Transport[TestTransport]{
         context:     ?fixture.io,
         open:        test_open, accept: test_accept, ready: test_ready, read: test_read,
