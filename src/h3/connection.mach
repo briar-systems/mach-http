@@ -382,7 +382,9 @@ pub rec Stream {
     outbound:                 content.Content;
     outbound_body_chunks:     usize;
     # its request is a HEAD, so the response may state a length and carries no body
-    asks_head:           bool;
+    asks_head: bool;
+    # it carries a tunnel, see `open_tunnel`
+    tunnel:              bool;
     qpack_blocked:       bool;
     retry_pending:       bool;
     remote_end_reported: bool;
@@ -791,6 +793,7 @@ fun reset_stream(stream: *Stream, memory_value: StreamMemory) {
     stream.output_offset            = 0;
     stream.output_end_stream        = false;
     stream.exchange                 = nil;
+    stream.tunnel                   = false;
     stream.reset_code               = H3_NO_ERROR;
     stream.read_parked              = false;
     stream.write_parked             = false;
@@ -2717,7 +2720,7 @@ fun process_request_frame[T](engine: *Engine[T], stream: *Stream) Event {
             val limits: body.Limits = inbound_body_limits[T](engine);
             # the declared length streams through reads the body reader bounds
             # itself, so only the frame count is policed here
-            if (stream.inbound_body_chunks >= limits.max_chunks) {
+            if (stream.inbound_body_chunks >= limits.max_chunks && !stream.tunnel) {
                 ret stream_failure[T](engine, stream, H3_EXCESSIVE_LOAD);
             }
             stream.inbound_body_chunks = stream.inbound_body_chunks + 1;
@@ -2998,15 +3001,15 @@ pub fun offer_data[T](engine: *Engine[T], id: u64, input: *u8,
     if (engine.configured.frames.max_frame_payload < take::u64) {
         take = engine.configured.frames.max_frame_payload::usize;
     }
-    if (take > limits.max_chunk_bytes) { take = limits.max_chunk_bytes; }
+    if (take > limits.max_chunk_bytes && !stream.tunnel) { take = limits.max_chunk_bytes; }
     val final: bool = end_stream && take == length;
     if (stream.outbound.forbidden && take != 0) {
         ret Offer{status: OFFER_ERROR, consumed: 0, produced: 0,
             stream_id: id, error: ERROR_PROTOCOL};
     }
-    if (stream.outbound_body_chunks >= limits.max_chunks
+    if (!stream.tunnel && (stream.outbound_body_chunks >= limits.max_chunks
         || take::u64 > limits.max_bytes
-        || stream.outbound.counted > limits.max_bytes - take::u64) {
+        || stream.outbound.counted > limits.max_bytes - take::u64)) {
         ret Offer{status: OFFER_ERROR, consumed: 0, produced: 0,
             stream_id: id, error: ERROR_LIMIT};
     }
@@ -3500,6 +3503,32 @@ pub fun release_event[T](engine: *Engine[T], id: u64, generation: u64) bool {
     ret true;
 }
 
+# whether the stream has no exchange that still runs
+fun exchange_over(stream: *Stream) bool {
+    ret stream.exchange == nil || stream.exchange.state == exchange.COMPLETE_STATE
+        || stream.exchange.state == exchange.CANCELLED_STATE
+        || stream.exchange.state == exchange.TIMED_OUT_STATE
+        || stream.exchange.state == exchange.FAILED_STATE;
+}
+
+# leaves a stream to the tunnel its host answered a CONNECT with. its exchange is over
+# and let go, and the stream goes on: DATA is what the tunnel carries, and the end of
+# the stream is its end. the limits of a message's body are none of the tunnel's
+# ---
+# id:         a stream whose response head was sent, and not the end of it
+# generation: the use of it the exchange had
+# ret:        false when there is no such stream, or its exchange still runs
+pub fun open_tunnel[T](engine: *Engine[T], id: u64, generation: u64) bool {
+    val stream: *Stream = stream_for[T](engine, id);
+    if (stream == nil || stream.generation != generation || stream.kind != STREAM_REQUEST
+        || !stream_writable(stream) || !stream.initial_headers_sent
+        || stream.output_end_stream || !exchange_over(stream)) { ret false; }
+    stream.exchange = nil;
+    stream.tunnel   = true;
+    list_remove[T](engine, LIST_EXCHANGE, stream);
+    ret true;
+}
+
 # ends a closed stream and gives its buffers back. its record follows when the
 # transport settles the stream, which `process` sees to: at once, or when the
 # peer has acknowledged it
@@ -3507,10 +3536,7 @@ pub fun release_stream[T](engine: *Engine[T], id: u64, generation: u64) bool {
     val stream: *Stream = stream_for[T](engine, id);
     if (stream == nil || stream.generation != generation || !stream_terminal(stream)
         || stream.held || stream.retry_pending || owes_feedback(stream)
-        || (stream.exchange != nil && stream.exchange.state != exchange.COMPLETE_STATE
-        && stream.exchange.state != exchange.CANCELLED_STATE
-        && stream.exchange.state != exchange.TIMED_OUT_STATE
-        && stream.exchange.state != exchange.FAILED_STATE)) { ret false; }
+        || !exchange_over(stream)) { ret false; }
     val ended: TransportOperation = end_stream[T](engine, stream);
     if (ended.status != TRANSPORT_OK) { transport_failure[T](engine, ended); }
     ret true;
@@ -5092,6 +5118,63 @@ test limits__body_chunks_and_frames_transactional {
     if (exhausted.status != OFFER_ERROR || exhausted.error != ERROR_LIMIT
         || stream_for[TestTransport](?outbound.engine, 0).outbound.counted != 2
         || stream_for[TestTransport](?outbound.engine, 0).outbound_body_chunks != 1) { ret 10; }
+    ret 0;
+}
+
+# more frames and more bytes than any message may have, each way
+test open_tunnel__outlives_its_exchange_and_its_limits {
+    var configured: Config = test_config();
+    configured.messages.request_body.max_chunks       = 1;
+    configured.messages.response_body.max_chunks      = 1;
+    configured.messages.response_body.max_bytes       = 2;
+    configured.messages.response_body.max_chunk_bytes = 2;
+    var fixture: Fixture;
+    if (!make_fixture(?fixture, SERVER, configured)
+        || server_handshake(?fixture).kind != EVENT_SETTINGS) { ret 1; }
+    var input:   [32]u8;
+    val payload: [3]u8 = "abc";
+    var length:  usize = static_request(?input[0], 32);
+    length = length + append_frame(?input[length], 32 - length, frame.FRAME_DATA, ?payload[0], 3);
+    length = length + append_frame(?input[length], 32 - length, frame.FRAME_DATA, ?payload[0], 1);
+    val wire: *TestWire = peer_stream(?fixture, 0, ?input[0], length, true);
+    if (wire == nil) { ret 2; }
+    val request: Event = drive(?fixture, EVENT_REQUEST_HEADERS, 32);
+    var storage: ExchangeMemory;
+    if (!make_exchange(?storage, request.generation, 0)
+        || !bind_exchange[TestTransport](?fixture.engine, 0, ?storage.exchange)
+        || !release_event[TestTransport](?fixture.engine, 0, request.generation)) { ret 3; }
+    var response: [1]field.Field;
+    response[0] = field.Field{name: view.view(":status", 7), value: view.view("200", 3),
+        sensitive: false};
+    if (open_tunnel[TestTransport](?fixture.engine, 0, request.generation)
+        || send_headers[TestTransport](?fixture.engine, 0, ?response[0], 1, false, false).status
+        != OFFER_OUTPUT
+        || open_tunnel[TestTransport](?fixture.engine, 0, request.generation)
+        || exchange.cancel_exchange(?storage.exchange) != exchange.FINISH_OK
+        || !open_tunnel[TestTransport](?fixture.engine, 0, request.generation)
+        || exchange_for[TestTransport](?fixture.engine, 0) != nil
+        || tick[TestTransport](?fixture.engine).kind != EVENT_NONE) { ret 4; }
+    process[TestTransport](?fixture.engine);
+
+    var taken: usize = 0;
+    for (taken < 4) {
+        val piece: Event = drive(?fixture, EVENT_DATA, 32);
+        if (piece.data_length == 0
+            || !consume_data[TestTransport](?fixture.engine, 0, piece.data_length)) { ret 5; }
+        taken = taken + piece.data_length;
+    }
+    if (taken != 4 || drive(?fixture, EVENT_STREAM_END, 32).stream_id != 0) { ret 5; }
+
+    var sent: usize = 0;
+    for (sent < 3) {
+        if (offer_data[TestTransport](?fixture.engine, 0, ?payload[0], 3, false).consumed != 3) { ret 6; }
+        process[TestTransport](?fixture.engine);
+        sent = sent + 1;
+    }
+    if (offer_data[TestTransport](?fixture.engine, 0, nil, 0, true).status != OFFER_DONE) { ret 7; }
+    drive(?fixture, EVENT_NONE, 32);
+    if (!wire.finished
+        || !release_stream[TestTransport](?fixture.engine, 0, request.generation)) { ret 8; }
     ret 0;
 }
 

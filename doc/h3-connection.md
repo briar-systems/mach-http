@@ -324,6 +324,10 @@ HTTP/2 connection boundary, through the shared `http.core.section` validator. A
 received field name must be lowercase. A caller's name
 may use any case and is written lowercase by the QPACK encoder.
 
+`open_tunnel` leaves a stream to the tunnel a host answered a CONNECT with, once its
+exchange has ended. The engine lets go of the exchange, and the limits of a message's
+body no longer apply to the stream.
+
 ## QPACK and receive credit
 
 HEADERS payload is copied into the stream's bounded QPACK field decoder. Frame header

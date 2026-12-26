@@ -8,8 +8,8 @@ bounded and allocation-free.
 `http.websocket.negotiation.server` accepts a common `http.core.exchange.Exchange`.
 For HTTP/1.1 it validates GET, `Connection: Upgrade`, `Upgrade: websocket`, version
 13, a unique canonical key, and an offered subprotocol before committing status 101.
-For HTTP/2 and HTTP/3 it validates CONNECT, the external `websocket` protocol value,
-version 13, and the absence of connection-specific HTTP/1 fields before committing
+For HTTP/2 and HTTP/3 it validates an extended CONNECT (`method.EXTENDED_CONNECT`) whose
+`:protocol` is `websocket`, version 13, and the absence of connection-specific HTTP/1 fields before committing
 status 200. The response therefore follows the same cancellation, commit, and
 completion lifecycle as every other service exchange.
 

@@ -98,6 +98,9 @@ pub def SubmitFileFun:    fun(ptr, Token, *cancel.Scope, io_stream.File, u64, us
 # writes a range of a file and completes as a WRITE with the bytes sent, which may
 # be fewer than asked for. the file is borrowed until then. IO_UNSUPPORTED answers
 # for a file or stream that cannot do it
+#
+# runtime is nil for a stream that no runtime carries, such as one of a multiplexed
+# connection
 pub rec Adapter {
     runtime:               *io_runtime.Runtime;
     context:               ptr;
@@ -223,7 +226,7 @@ fun reason_error(reason: cancel.Reason, operation: io_error.Operation) io_error.
 }
 
 pub fun adapter_valid(adapter: *Adapter) bool {
-    ret adapter != nil && adapter.runtime != nil
+    ret adapter != nil
         && (adapter.security == PLAINTEXT || adapter.security == SECURED)
         && adapter.submit_read::usize != 0
         && adapter.submit_readable::usize != 0

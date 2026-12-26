@@ -305,7 +305,9 @@ pub rec Stream {
     schedule_credit: i64;
     exchange:        *exchange.Exchange;
     # its request is a HEAD, so the response may state a length and carries no body
-    asks_head:     bool;
+    asks_head: bool;
+    # it carries a tunnel, see `open_tunnel`
+    tunnel:        bool;
     decoder:       hpack.Decoder;
     memory:        StreamMemory;
     retry_pending: bool;
@@ -649,6 +651,7 @@ fun reset_stream(stream: *Stream) {
     stream.writable                 = false;
     stream.schedule_credit          = 0;
     stream.exchange                 = nil;
+    stream.tunnel                   = false;
     stream.decoder                  = decoder;
     stream.retry_pending            = false;
     stream.pending_reset            = H2_NO_ERROR;
@@ -1183,16 +1186,16 @@ fun timed_head(engine: *Engine, kind: usize) deadline.Deadline {
     ret deadline.Deadline{active: true, at: @due_of(stream_of(engine.lists[kind].head), kind)};
 }
 
-# the peer owes this stream the rest of its half
+# the peer owes this stream the rest of its half. it owes a tunnel nothing
 fun peer_owes(stream: *Stream) bool {
-    ret stream.live && (stream.state == STREAM_OPEN
+    ret stream.live && !stream.tunnel && (stream.state == STREAM_OPEN
         || stream.state == STREAM_HALF_CLOSED_LOCAL || stream.state == STREAM_RESERVED_REMOTE)
         && (!stream.initiated_local || stream.initial_headers_sent);
 }
 
 # the host has output the stream's own send window holds back
 fun send_stalled(stream: *Stream) bool {
-    ret stream.live && stream.writable && stream.initial_headers_sent
+    ret stream.live && !stream.tunnel && stream.writable && stream.initial_headers_sent
         && stream.send_window <= 0 && stream_writable(stream);
 }
 
@@ -1666,16 +1669,46 @@ pub fun open_local(engine: *Engine, bound: *exchange.Exchange) u32 {
     ret id;
 }
 
+# whether the stream has no exchange that still runs
+fun exchange_over(stream: *Stream) bool {
+    ret stream.exchange == nil || stream.exchange.state == exchange.COMPLETE_STATE
+        || stream.exchange.state == exchange.CANCELLED_STATE
+        || stream.exchange.state == exchange.TIMED_OUT_STATE
+        || stream.exchange.state == exchange.FAILED_STATE;
+}
+
+# whether the stream's response head was given, though its frames may still wait for
+# output, and with more of the stream to follow
+fun head_given(engine: *Engine, stream: *Stream) bool {
+    ret stream.initial_headers_sent || (engine.header_output_active
+        && engine.header_output_stream == stream.id && !engine.header_output_push
+        && !engine.header_output_interim && !engine.header_output_end_stream);
+}
+
+# leaves a stream to the tunnel its host answered a CONNECT with. its exchange is over
+# and let go, and the stream goes on: DATA is what the tunnel carries, and the end of
+# the stream is its end. the engine then holds the stream to no deadline of a message,
+# since a tunnel may be silent both ways, so its host bounds it
+# ---
+# id:         a stream whose response head was given, and not the end of it
+# generation: the use of it the exchange had
+# ret:        false when there is no such stream, or its exchange still runs
+pub fun open_tunnel(engine: *Engine, id: u32, generation: u64) bool {
+    val stream: *Stream = stream_for(engine, id);
+    if (stream == nil || stream.generation != generation || !stream_writable(stream)
+        || !head_given(engine, stream) || !exchange_over(stream)) { ret false; }
+    stream.exchange = nil;
+    stream.tunnel   = true;
+    refresh_stream(engine, stream);
+    ret true;
+}
+
 pub fun release_stream(engine: *Engine, id: u32, generation: u64, now: time.Instant) bool {
     val stream: *Stream = stream_for(engine, id);
     if (stream == nil || !deadline.valid_now(now)
         || stream.generation != generation || stream.state != STREAM_CLOSED
         || (engine.held_stream == id && engine.held_kind != EVENT_DATA)
-        || stream.retry_pending
-        || (stream.exchange != nil && stream.exchange.state != exchange.COMPLETE_STATE
-        && stream.exchange.state != exchange.CANCELLED_STATE
-        && stream.exchange.state != exchange.TIMED_OUT_STATE
-        && stream.exchange.state != exchange.FAILED_STATE)) { ret false; }
+        || stream.retry_pending || !exchange_over(stream)) { ret false; }
     if (engine.active_streams != 0) { engine.active_streams = engine.active_streams - 1; }
     val owes: bool = stream.owes_reset;
     val owed: u32  = stream.owed_reset;
@@ -6206,6 +6239,72 @@ test deadline__request_just_inside_wait_takes_over {
     val expired: Event = tick(?fixture.engine, due);
     if (expired.kind != EVENT_STREAM_RESET || expired.stream_id != 1
         || fixture.engine.state == FAILED) { ret 5; }
+    ret 0;
+}
+
+# a tunnel is silent for longer than any message may take, and its stream stands
+test open_tunnel__outlives_its_exchange_and_its_deadlines {
+    var fixture: Fixture;
+    var first:   ExchangeMemory;
+    if (!served_handshake(?fixture) || !open_request(?fixture, 1, false, ?first)) { ret 1; }
+    val generation: u64 = stream_for(?fixture.engine, 1).generation;
+    fixture.engine.total_deadline = deadline.none();
+    if (open_tunnel(?fixture.engine, 1, generation) || !respond(?fixture, 1)
+        || open_tunnel(?fixture.engine, 1, generation)) { ret 2; }
+    if (exchange.cancel_exchange(?first.exchange) != exchange.FINISH_OK
+        || open_tunnel(?fixture.engine, 1, generation + 1)
+        || !open_tunnel(?fixture.engine, 1, generation)
+        || exchange_for(?fixture.engine, 1) != nil) { ret 3; }
+
+    # neither the request nor a write the peer's window holds back is timed, and the
+    # scope its exchange ended with is nothing to the stream
+    val stream: *Stream = stream_for(?fixture.engine, 1);
+    stream.send_window = 0;
+    if (!set_writable(?fixture.engine, 1, true, fixture.clock)
+        || fixture.engine.lists[LIST_REQUEST].count != 0
+        || fixture.engine.lists[LIST_STALL].count != 0
+        || next_deadline(?fixture.engine).active
+        || tick(?fixture.engine, test_now(100000)).kind != EVENT_NONE
+        || stream.state != STREAM_OPEN) { ret 4; }
+
+    # both ways still carry bytes, and each side ends its own
+    stream.send_window = 64;
+    val bytes: [4]u8 = "ping";
+    fixture.clock = test_now(100000);
+    if (receive_frame(?fixture, frame.FRAME_DATA, frame.FLAG_END_STREAM, 1, ?bytes[0],
+        4).kind != EVENT_DATA || !consume_data(?fixture.engine, 1, 4)) { ret 5; }
+    if (!set_writable(?fixture.engine, 1, true, fixture.clock)
+        || offer_data(?fixture.engine, 1, ?bytes[0], 4, true, fixture.clock).status != OFFER_DONE
+        || !drain_output(?fixture) || stream.state != STREAM_CLOSED
+        || !release_stream(?fixture.engine, 1, generation, fixture.clock)) { ret 6; }
+    ret 0;
+}
+
+# a head that waits for its turn to be framed has been given all the same, and an interim
+# one opens nothing
+test open_tunnel__while_its_head_waits {
+    var fixture: Fixture;
+    var first:   ExchangeMemory;
+    if (!served_handshake(?fixture) || !open_request(?fixture, 1, false, ?first)) { ret 1; }
+    val generation: u64 = stream_for(?fixture.engine, 1).generation;
+    if (exchange.cancel_exchange(?first.exchange) != exchange.FINISH_OK) { ret 2; }
+
+    var head: [1]field.Field;
+    head[0] = named(":status", 7, "103", 3);
+    if (send_headers(?fixture.engine, 1, ?head[0], 1, false, true).status != OFFER_OUTPUT
+        || open_tunnel(?fixture.engine, 1, generation)
+        || !submit_write(?fixture.engine, fixture.clock)) { ret 3; }
+    head[0] = named(":status", 7, "200", 3);
+    if (send_headers(?fixture.engine, 1, ?head[0], 1, false, true).status != OFFER_DONE
+        || stream_for(?fixture.engine, 1).initial_headers_sent
+        || !open_tunnel(?fixture.engine, 1, generation)) { ret 4; }
+
+    var written: transport.Completion = transport.completed(fixture.io.write_token,
+        transport.WRITE, fixture.io.write_length);
+    if (complete_io(?fixture.engine, ?written, fixture.clock).kind == EVENT_ERROR
+        || !drain_output(?fixture) || !stream_for(?fixture.engine, 1).initial_headers_sent) {
+        ret 5;
+    }
     ret 0;
 }
 

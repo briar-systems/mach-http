@@ -116,7 +116,8 @@ port matches the same host on any port.
 
 Path patterns begin with `/`. `:name` captures one non-empty segment and a terminal
 `*name` captures the remaining path. The standalone `*` pattern handles asterisk and
-authority request targets. Compiled routes borrow method, host, pattern, and parameter
+authority request targets. An extended CONNECT opens over HTTP/2 and HTTP/3 what a GET
+with an upgrade does over HTTP/1, so the routes of a GET take it. Compiled routes borrow method, host, pattern, and parameter
 name views for the router generation. Dispatch captures borrow the request path for
 the request generation. Recompilation advances the router generation and invalidates
 prior matches. `decode_capture` writes decoded values into caller storage.

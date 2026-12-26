@@ -16,10 +16,19 @@ pub val OPTIONS:   Kind = 7;
 pub val TRACE:     Kind = 8;
 pub val PATCH:     Kind = 9;
 pub val EXTENSION: Kind = 10;
+# a CONNECT that names a protocol to be spoken on its stream and a target it is spoken
+# with (rfc 8441, rfc 9220). it shares a token with CONNECT and little else, since a
+# CONNECT names only an authority
+pub val EXTENDED_CONNECT: Kind = 11;
 
+# ---
+# kind:     which method it is
+# token:    its name on the wire
+# protocol: what an EXTENDED_CONNECT asks to speak, empty for every other
 pub rec Method {
-    kind:  Kind;
-    token: view.View;
+    kind:     Kind;
+    token:    view.View;
+    protocol: view.View;
 }
 
 fun token_char(c: u8) bool {
@@ -58,9 +67,19 @@ pub fun extension(token: view.View) Method {
     ret Method{kind: EXTENSION, token: token};
 }
 
+# ---
+# protocol: what is to be spoken on the stream, as `:protocol` named it
+# ret:      an EXTENDED_CONNECT for it
+pub fun extended_connect(protocol: view.View) Method {
+    ret Method{kind: EXTENDED_CONNECT, token: view.view("CONNECT", 7), protocol: protocol};
+}
+
 pub fun valid(m: Method, max_bytes: usize) bool {
     if (!valid_token(m.token, max_bytes)) { ret false; }
     if (m.kind == EXTENSION)              { ret true; }
+    if (m.kind == EXTENDED_CONNECT) {
+        ret view.view_eq_str(m.token, "CONNECT") && valid_token(m.protocol, max_bytes);
+    }
     val known: Method = from_kind(m.kind);
     if (known.kind == 0) { ret false; }
     ret view.view_eq_str(m.token, known.token.data);
@@ -82,5 +101,10 @@ test valid__canonical_and_extension_tokens {
     if (valid(extension(view.view("BAD METHOD", 10)), 16))               { ret 5; }
     if (valid(extension(view.view("", 0)), 16))                          { ret 6; }
     if (!is_idempotent(DELETE) || is_idempotent(PATCH) || is_safe(POST)) { ret 7; }
+    if (!valid(extended_connect(view.view("websocket", 9)), 16)
+        || valid(extended_connect(view.view("", 0)), 16)
+        || valid(extended_connect(view.view("web socket", 10)), 16)
+        || valid(from_kind(EXTENDED_CONNECT), 16)
+        || is_idempotent(EXTENDED_CONNECT)) { ret 8; }
     ret 0;
 }
