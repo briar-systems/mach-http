@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.35.0] - 2026-12-26
+
 ### Changed
 
 - **Breaking:** `submit_write` of the HTTP/1.1 engine takes the time, as the HTTP/2 engine's does. #340
